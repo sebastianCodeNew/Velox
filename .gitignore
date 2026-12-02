@@ -49,3 +49,6 @@ prefill_*.log
 
 # Multi-agent orchestration scratch state
 /.agents/
+
+# Third-party benchmark data, fetched by benchmarks/fetch_bfcl_data.py
+/eval/
