@@ -106,10 +106,11 @@ Each slice ends in a measurable gate, and no slice lands without one.
 1. **Layout from the file.** ✅ **Landed.** Replace K2's hand-computed arena
    offsets with a table derived by walking the GGUF tensor list. See the result
    section below.
-2. **Q6_K GEMV.** Native read, no re-pack. Gate: bit-comparable against a
-   reference dequant of one tensor.
-3. **Short-conv layer.** `in_proj` (Q4_K) → 3-way split → depthwise k=7 with a
-   6-token rolling cache → `out_proj`. Gate: layer-0 output vs a CPU reference.
+2. **Q4_K GEMV.** ✅ **Landed.** Native read, no re-pack. Gate: bit-exact
+   dequant and double-precision dot product.
+3. **Short-conv layer.** ✅ **Landed.** `in_proj` (Q4_K) → 3-way split →
+   depthwise k=7 with a 6-value rolling cache → `out_proj`. Gate: layer output
+   vs a CPU reference, single step and three steps.
 4. **Attention layer.** QKV → QK-norm → RoPE → per-head gate → sliding or full
    window → out_proj. Gate: same, per layer type.
 5. **FFN.** Reuse the existing SwiGLU kernels, with Q6_K on the 12 layers whose
@@ -118,8 +119,54 @@ Each slice ends in a measurable gate, and no slice lands without one.
 7. **Token parity.** Greedy 64 tokens against `llama-cli` on the same GGUF.
    Gate: identical token ids, then throughput measured on both.
 
-Slices 1–2 are model-agnostic and also retire the hardcoded-offset class of bug
+Slices 1–3 are model-agnostic and also retire the hardcoded-offset class of bug
 that produced the 12.2 GB DAG offsets and the `--batch 2` corruption.
+
+## Slice 2 result: native Q4_K GEMV
+
+`src/runners/velox_lfm3_gemv.cuh`, gated by `scripts/lfm3_gemv_test.cu`
+(`scripts/build_gemv_test.ps1`). One warp per output row, each lane owning 8
+consecutive weights of one 32-weight half-group, so a warp covers a 256-weight
+block with coalesced 32-byte reads and one `(scale, min)` pair per lane per
+block. Nibbles expand via LOP3 + 1024.0-bias half2 (4 nibbles per 2
+instructions). ptxas: 35 registers, 0 spill.
+
+Gate on seven Q4_K tensors of four shapes: dequant parity `max_abs = 0.000e+00`
+(bit-exact against a CPU dequant of the file's packed 144-byte blocks), dot
+product `max_rel <= 2.7e-06` against double. Throughput 124 GB/s steady on
+`blk.0.ffn_gate.weight` (7680×2048), 66% of the ~188 GB/s L2 peak, at 750–1500
+MHz SM clock.
+
+## Slice 3 result: short-conv layer
+
+`src/runners/velox_lfm3_shortconv.cuh`, gated by `scripts/lfm3_shortconv_test.cu`
+(`scripts/build_shortconv_test.ps1`). The kernel fuses the elementwise `b*x`,
+the 7-tap depthwise conv, the `c ⊙ conv_out` gate and the rolling-cache shift;
+`in_proj` and `out_proj` reuse the slice-2 GEMV. ptxas: 40 registers, 0 spill.
+
+Reference semantics were read from llama.cpp, not guessed:
+`src/models/lfm-base.cpp` `build_lfm_shortconv` (causal path) and
+`ggml-cpu/ops.cpp` `ggml_compute_forward_ssm_conv_f32`. Tap 0 is the oldest
+element, tap `d_conv-1` the newest; the conv kernel is channel-major
+(`conv[t*n_embd + i]`); the state is the last `d_conv-1 = 6` values of `b*x`.
+
+Gate on layers 0, 1, 3, 11, 23: single-step `max_rel <= 4.6e-04`,
+`max_abs <= 4.2e-08`; three-step worst `max_abs` equals the single-step value
+exactly, so the cache update is verified, not just the first token. Throughput
+0.082 ms / 119 GB/s for the whole layer.
+
+## RoPE: resolved, full 128-dim
+
+The earlier "partial, 64 of 128 dims" reading was **wrong**. llama.cpp
+`llama-model.cpp` throws `invalid n_rot` unless `n_rot_full ==
+n_embd_head_k_full`, and the GGUF's `rope.dimension_count` is 128, so the
+rotation covers all 128 dims. `rope_freqs.weight` has 64 entries because a
+128-dim NEOX rotation needs one frequency per pair.
+
+Exact form (llama.cpp `ggml_rope_cache_init` + `rotate_pairs`, NEOX):
+`theta_i = pos * freq_base^(-2i/128) / ff_i` for `i = 0..63`, `ff_i` from
+`rope_freqs` on full layers (NULL on sliding layers), `freq_base = 1e6` on full
+layers and `1e4` on sliding layers; pairs are `(i, i+64)`.
 
 ## Slice 1 result: layout derived from the file
 
@@ -177,11 +224,11 @@ Nothing here should become a constant in the runner:
 | `lfm3.shortconv.l_cache` | 7 |
 | `lfm3.context_length` | 262144 |
 
-**Open question for slice 4.** The earlier survey said "partial RoPE, 64 of 128
-dims", taken from the HF config. The GGUF says `rope.dimension_count = 128` and
-`rope_freqs.weight` has 64 entries — 64 frequencies, which is what a *full*
-128-dim rotation needs (one per pair). Those two readings disagree, and slice 4
-must settle it against llama.cpp's implementation rather than assume either.
+**Resolved for slice 4.** The earlier survey said "partial RoPE, 64 of 128
+dims", taken from the HF config. That was wrong: llama.cpp throws `invalid
+n_rot` unless `n_rot_full == n_embd_head_k_full`, and the GGUF's
+`rope.dimension_count` is 128, so the rotation is full 128-dim. See the RoPE
+section above for the exact form.
 
 ## What is deliberately not in scope
 
