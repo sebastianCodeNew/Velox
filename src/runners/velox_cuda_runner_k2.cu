@@ -1076,6 +1076,18 @@ static void velox_stage_report(cudaStream_t stream) {
 // runner; graph replay bypasses it.
 static int g_dump_layer0 = 0;
 
+// Continuous-batching policy. batch=1 keeps the full context; batch=N splits
+// the KV pool into N regions of max_seq_len/N positions each, so a scheduler can
+// hand each sequence its own kv_base. KV is 144 KiB per token on K2, so the pool
+// is the binding constraint: batch 2 at 4096 total would need 1125 MiB.
+static int g_batch = 1;
+
+static size_t velox_effective_max_s(void) {
+    const size_t b = (g_batch > 1) ? (size_t)g_batch : 1ULL;
+    const size_t s = VELOX_MODEL_MAX_SEQ_LEN / b;
+    return (s < 1ULL) ? 1ULL : s;
+}
+
 static void velox_dump_layer0(const float* act_base, size_t rows, cudaStream_t stream) {
     cudaStreamSynchronize(stream);
     const size_t n = 64;
@@ -1138,7 +1150,7 @@ static void velox_run_batched_layers_q4(
         VELOX_STAGE_BEGIN(2);
         velox_cuda_rope_batched<<<dim3((unsigned int)rope_blocks, (unsigned int)B), dim3(128), 0, stream>>>(
             q_base, (__half*)ctx->kv_cache_pool,
-            layer, B, num_q, VELOX_MODEL_MAX_SEQ_LEN, d_positions, VELOX_MODEL_ROPE_THETA
+            layer, B, num_q, max_s, d_positions, VELOX_MODEL_ROPE_THETA
         );
         VELOX_STAGE_END(2);
 
@@ -1146,7 +1158,7 @@ static void velox_run_batched_layers_q4(
         VELOX_STAGE_BEGIN(3);
         velox_cuda_gqa_attn_batched<<<dim3((unsigned int)VELOX_NUM_HEADS, (unsigned int)B), dim3(32), 0, stream>>>(
             q_base, (__half*)ctx->kv_cache_pool,
-            layer, B, num_q, VELOX_MODEL_MAX_SEQ_LEN, d_positions
+            layer, B, num_q, max_s, d_positions
         );
         VELOX_STAGE_END(3);
 
@@ -1715,7 +1727,7 @@ static void velox_evaluate_lm_head_batched_legacy(
 // B candidate rows, run all 36 fused layers in one weights-stream pass,
 // and batch-evaluate the LM head. Shared by the CUDA-graph capture prologue
 // and the legacy fallback so both paths dispatch through the same code.
-#define RUN_VERIFY_BATCH(N) case N: velox_run_batched_layers_q4<N>(ctx, hidden, norm, q, act, d_positions, (float*)ctx->kv_cache_pool, VELOX_MODEL_MAX_SEQ_LEN, stream); break;
+#define RUN_VERIFY_BATCH(N) case N: velox_run_batched_layers_q4<N>(ctx, hidden, norm, q, act, d_positions, (float*)ctx->kv_cache_pool, velox_effective_max_s(), stream); break;
 static void velox_verify_forward_full(
     VeloxCudaArena* ctx,
     int batch,
@@ -1810,7 +1822,7 @@ static void velox_prefill_chunk_body(
         chunk, dim
     );
 
-    #define DISPATCH_CASE(N) case N: velox_run_batched_layers_q4<N>(ctx, hidden_base, norm_base, q_base, act_base, d_positions, (float*)ctx->kv_cache_pool, VELOX_MODEL_MAX_SEQ_LEN, stream); break;
+    #define DISPATCH_CASE(N) case N: velox_run_batched_layers_q4<N>(ctx, hidden_base, norm_base, q_base, act_base, d_positions, (float*)ctx->kv_cache_pool, velox_effective_max_s(), stream); break;
     switch (chunk) {
         DISPATCH_CASE(1)
         DISPATCH_CASE(2)
@@ -2022,6 +2034,10 @@ int main(int argc, char** argv) {
             g_top_k = atoi(argv[++i]);
         } else if (strcmp(argv[i], "--sample-seed") == 0 && i + 1 < argc) {
             g_sample_seed = (unsigned long long)strtoull(argv[++i], NULL, 10);
+        } else if (strcmp(argv[i], "--batch") == 0 && i + 1 < argc) {
+            g_batch = atoi(argv[++i]);
+            if (g_batch < 1) g_batch = 1;
+            if (g_batch > 8) g_batch = 8;
         } else if (strcmp(argv[i], "--dump-layer0") == 0) {
             g_dump_layer0 = 1;
         } else if (strcmp(argv[i], "--decode-path") == 0 && i + 1 < argc) {
@@ -2425,7 +2441,7 @@ int main(int argc, char** argv) {
                         hidden_base, d_tokens,
                         VELOX_DEV_W_Q4_PTR(&ctx, 0ULL), VELOX_DEV_S_Q4_PTR(&ctx, 0ULL),
                         1, VELOX_HIDDEN_DIM);
-                    velox_run_batched_layers_q4<1>(&ctx, hidden_base, norm_base, q_base, act_base, d_positions, (float*)ctx.kv_cache_pool, VELOX_MODEL_MAX_SEQ_LEN, stream);
+                    velox_run_batched_layers_q4<1>(&ctx, hidden_base, norm_base, q_base, act_base, d_positions, (float*)ctx.kv_cache_pool, velox_effective_max_s(), stream);
                     velox_evaluate_lm_head_batched(&ctx, hidden_base, 1, d_positions, d_tokens, stream);
                 } else {
                     velox_K2_Horizon_3_7B_decode_cuda(&ctx, next_tok, pos, 1ULL, stream);
