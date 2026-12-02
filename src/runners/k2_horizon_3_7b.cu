@@ -8,8 +8,15 @@
 
 #include <cuda_runtime.h>
 #include <cuda_fp16.h>
-#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 8))
+#if defined(__CUDACC_VER_MAJOR__) && (__CUDACC_VER_MAJOR__ > 11 || (__CUDACC_VER_MAJOR__ == 11 && __CUDACC_VER_MINOR__ >= 11))
 #include <cuda_fp8.h>
+// CUDA 11.8+ ships __nv_fp8_e4m3 with a float conversion operator. The older
+// __e4m3_to_float free function is not available for every architecture (it is
+// gated behind sm_89 in recent toolkits), so the conversion goes through the
+// type's own operator, which works on all targets.
+__device__ __forceinline__ float velox_fp8_e4m3_to_float(__nv_fp8_e4m3 x) {
+    return static_cast<float>(x);
+}
 #else
 // CUDA < 11.8 has no FP8 type or conversion intrinsics. The FP8 execution
 // path is unused for GGUF Q4/Q6 checkpoints, but the type must still exist so
@@ -17,7 +24,7 @@
 // E4M3 (bias 7) storage type plus an exact software decoder.
 typedef unsigned char __nv_fp8_e4m3;
 
-__device__ __forceinline__ float __e4m3_to_float(__nv_fp8_e4m3 x) {
+__device__ __forceinline__ float velox_fp8_e4m3_to_float(__nv_fp8_e4m3 x) {
     const uint32_t bits = (uint32_t)x;
     const uint32_t sign = (bits >> 7) & 1u;
     const uint32_t exp  = (bits >> 3) & 0xFu;
@@ -4213,8 +4220,8 @@ __global__ void __launch_bounds__(256, 4) velox_cuda_flash_attn3_fp8(
         // FP8 dot product with per-tensor scales
         float score = 0.0f;
         if (tid < D) {
-            float q_val = __e4m3_to_float(s_q[tid]) * q_scale[0];
-            float k_val = __e4m3_to_float(s_k[tid]) * k_scale[0];
+            float q_val = velox_fp8_e4m3_to_float(s_q[tid]) * q_scale[0];
+            float k_val = velox_fp8_e4m3_to_float(s_k[tid]) * k_scale[0];
             score = q_val * k_val * scale;
         }
         // Warp reduction
@@ -4241,7 +4248,7 @@ __global__ void __launch_bounds__(256, 4) velox_cuda_flash_attn3_fp8(
 
         // Accumulate V
         if (tid < D) {
-            float v_val = __e4m3_to_float(s_v[tid]) * v_scale[0];
+            float v_val = velox_fp8_e4m3_to_float(s_v[tid]) * v_scale[0];
             acc_d = acc_d * alpha + beta * v_val;
         }
         __syncthreads();
