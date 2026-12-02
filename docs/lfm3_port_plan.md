@@ -108,6 +108,8 @@ Each slice ends in a measurable gate, and no slice lands without one.
    section below.
 2. **Q4_K GEMV.** ✅ **Landed.** Native read, no re-pack. Gate: bit-exact
    dequant and double-precision dot product.
+2b. **Q6_K GEMV.** ✅ **Landed.** Native 210 B blocks, no re-pack. Gate: bit-exact
+   dequant and double-precision dot product; the output head runs at 71 GB/s.
 3. **Short-conv layer.** ✅ **Landed.** `in_proj` (Q4_K) → 3-way split →
    depthwise k=7 with a 6-value rolling cache → `out_proj`. Gate: layer output
    vs a CPU reference, single step and three steps.
@@ -122,20 +124,24 @@ Each slice ends in a measurable gate, and no slice lands without one.
 Slices 1–3 are model-agnostic and also retire the hardcoded-offset class of bug
 that produced the 12.2 GB DAG offsets and the `--batch 2` corruption.
 
-## Slice 2 result: native Q4_K GEMV
+## Slice 2 result: native Q4_K and Q6_K GEMV
 
-`src/runners/velox_lfm3_gemv.cuh`, gated by `scripts/lfm3_gemv_test.cu`
-(`scripts/build_gemv_test.ps1`). One warp per output row, each lane owning 8
-consecutive weights of one 32-weight half-group, so a warp covers a 256-weight
-block with coalesced 32-byte reads and one `(scale, min)` pair per lane per
-block. Nibbles expand via LOP3 + 1024.0-bias half2 (4 nibbles per 2
-instructions). ptxas: 35 registers, 0 spill.
+`src/runners/velox_lfm3_gemv.cuh` (Q4_K) and `src/runners/velox_lfm3_gemv_q6k.cuh`
+(Q6_K), gated by `scripts/lfm3_gemv_test.cu` and
+`scripts/lfm3_gemv_q6k_test.cu` (`scripts/build_gemv_test.ps1`,
+`scripts/build_gemv_q6k_test.ps1`). Both use one warp per output row, each lane
+owning 8 consecutive weights of one half-group, so a warp covers a 256-weight
+block with one scale per lane. Q4_K expands nibbles via LOP3 + 1024.0-bias
+half2; Q6_K reads the native 210-byte blocks (byte reads, since a block is 2
+mod 4 and 32-bit loads would misalign). ptxas: 35 registers Q4_K, 37 Q6_K, 0
+spill.
 
-Gate on seven Q4_K tensors of four shapes: dequant parity `max_abs = 0.000e+00`
-(bit-exact against a CPU dequant of the file's packed 144-byte blocks), dot
-product `max_rel <= 2.7e-06` against double. Throughput 124 GB/s steady on
-`blk.0.ffn_gate.weight` (7680×2048), 66% of the ~188 GB/s L2 peak, at 750–1500
-MHz SM clock.
+Gate: dequant parity `max_abs = 0.000e+00` (bit-exact against a CPU dequant of
+the file's packed blocks, independently of the split representation), dot
+product `max_rel <= 5.9e-06` against double. Q4_K throughput 124 GB/s on
+`blk.0.ffn_gate.weight` (7680×2048), 66% of the ~188 GB/s L2 peak. Q6_K
+throughput 57–71 GB/s; the output head `token_embd` (128000×2048, 205 MiB) runs
+at 71 GB/s / 3.0 ms.
 
 ## Slice 3 result: short-conv layer
 
