@@ -38,6 +38,38 @@ depths, which is the expected behaviour for a 11-attention-layer hybrid.
 | QAD-Q4_0 | 40.57 | [38.74, 42.39] |
 | Q6_K | 31.61 | [30.24, 32.97] |
 
+Perplexity is a proxy, so the two candidates were also measured on the task the
+model is sold for. See the next section.
+
+## Tool-call accuracy (BFCL v4 `simple_python`, 400 cases)
+
+`benchmarks/bfcl_toolcall_eval.py` runs the 400 single-turn BFCL v4 cases through
+`llama-server` with the GGUF's own jinja chat template and tool-call parser.
+Scoring: exactly one call, exact function name, every provided argument must match
+a ground-truth acceptable value, required arguments present, no hallucinated
+arguments. Temperature 0.
+
+| Variant | AST match | 95% CI | args | calls | bad json |
+|---|---:|---|---:|---:|---:|
+| Q4_K_M | 360/400 = **90.0%** | ±2.94 pp | 21 | 18 | 1 |
+| Q6_K | 357/400 = 89.2% | ±3.04 pp | 23 | 18 | 2 |
+
+Difference: **+0.75 pp in favour of Q4_K_M**, SE 2.16 pp, z = 0.35, p = 0.73.
+There is no detectable accuracy difference between the two, and both fail on the
+same buckets with near-identical counts.
+
+**A 5.2% perplexity improvement produced no measurable task improvement.** The
+failure buckets are identical in shape, so the errors are model behaviour, not
+quantization damage. A representative `args` failure is `^` versus `**` notation:
+the model emits `x^2` where the ground truth enumerates only `x**2`, and BFCL's
+own AST checker fails those too.
+
+Caveat on the absolute number: `simple_python` is the easiest BFCL v4 category
+(single-turn, single call). The model card's headline BFCL V4 = 71.39 is an
+aggregate over `multiple`, `parallel`, `irrelevance`, `live_*` and `multi_turn`,
+which are materially harder. 90.0% on `simple` is consistent with ~71 overall; it
+is not evidence of beating the card.
+
 ## Effective bandwidth (decode)
 
 `bytes_per_token * tokens_per_second`, with the llama-bench reported size:
@@ -64,11 +96,13 @@ Q4_K_M, Q4_0 and Q6_K do not produce a speed advantage per byte.
   (single scale per 32 weights vs super-block scales plus 6-bit tensors). Speed
   does not buy back a 21.6% fidelity loss on a model sold for tool calling and
   structured output, where quantization damage surfaces first.
-- **Q6_K is rejected as the default.** It is the most accurate at 31.61, but the
-  gain over Q4_K_M is 5.2% with overlapping confidence intervals at this sample
-  size, and it costs 14.8% of decode speed plus 308 MiB. It remains the fallback
-  if real tool-call accuracy at Q4_K_M proves inadequate — the VRAM is there
-  (1352 MiB weights + 88 MiB KV at 4096 ctx leaves ~2.4 GiB free).
+- **Q6_K is rejected, now on task evidence rather than proxy evidence.** It has
+  the best perplexity (31.61, 5.2% under Q4_K_M) but scores 89.2% on BFCL
+  `simple_python` against Q4_K_M's 90.0% — a difference of 0.75 pp with p = 0.73,
+  i.e. none. Its perplexity advantage does not reach the task, while it costs
+  14.8% of decode speed and 308 MiB. There is no longer a case for keeping it as
+  a fallback: the accuracy check it was being held in reserve for has been run,
+  and it did not win.
 - **Q4_K_M sits at the knee:** 33.35 perplexity, 118.8 t/s at 1024 depth, and
   1044 MiB of weights.
 
