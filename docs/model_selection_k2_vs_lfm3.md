@@ -204,10 +204,20 @@ Even at 100% issue efficiency, 2.35 instructions/MAC caps this kernel at
 instruction mix alone**. The measured 0.89 is a further 4.1× lost to stalls,
 which `ncu` cannot attribute on this machine (`ERR_NVGPUCTRPERM`).
 
-The chunking hypothesis was tested and falsified: halving the prefill chunk to 8
-tokens doubles weight traffic, so a weight-bandwidth-bound kernel would have run
-~2× slower. Measured 7997/8022 ms against 8300 ms at chunk 16 — 4% *faster*.
-Prefill is instruction-bound, not memory-bound.
+The chunking hypothesis was tested and rejected on its structural prediction.
+Halving the prefill chunk to 8 tokens doubles weight traffic, so a
+weight-bandwidth-bound kernel would have run ~2× slower; it did not. Prefill is
+instruction-bound, not memory-bound.
+
+The exact percentage is not resolvable, and the earlier write-up of it was
+overstated. Chunk 8 measured 7997/8022 ms while the chunk-16 reference of
+8300 ms came from a different thermal window. Re-measured back to back today,
+chunk 16 gives 10,541/10,670 ms on the refactored source and 10,600/10,690 ms on
+the pre-refactor source, with `nvidia-smi` reporting 1740–1950 MHz sustained SM
+clock at 69–74 °C. Absolute prefill time on this laptop therefore drifts ~27%
+between windows. A 2× regression would still be unmistakable, which is why the
+structural conclusion stands; a 4% delta is not measurable without a same-window
+A/B, and any timing recorded here must carry the SM clock it was taken at.
 
 **That kernel is the same for both models.** It is the gate_up/down/qkv GEMM.
 Porting LFM3 does not touch it, and the gap does not shrink because the model is
