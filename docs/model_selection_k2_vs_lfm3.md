@@ -173,6 +173,42 @@ The FP32 CUDA-core ceiling at this card's 2100 MHz max clock is
 on tensor cores. Velox at 0.89 TFLOP/s is at 10% of the FP32 ceiling — the
 signature of scalar Q4_K dequant with no tensor-core path.
 
+That is confirmed directly from the binaries. `cuobjdump -sass` over
+`tools/llama-cpp-cuda/ggml-cuda.dll` counts **164,632 `HMMA` and 122,544
+`IMMA`** instructions; the same scan over Velox's runner counts **zero** of
+either. The absence of `QMMA` (INT4 tensor cores) also shows ggml is not
+multiplying Q4_K on INT4 hardware — it dequantizes to q8 and uses the INT8
+path, which is what the `q8_1` activation quantization exists for.
+
+The instruction stream explains why tuning this kernel cannot close the gap.
+The `gate_up` k-loop body is **601 SASS instructions per 256 MACs — 2.35
+instructions per MAC**:
+
+| Instruction group | Count | Share |
+|---|---:|---:|
+| `FFMA` (the multiply-accumulate) | 256 | 42.6% |
+| `FADD` + `FMUL` (Q4_K's `min·Σx` correction) | 208 | 34.6% |
+| dequant (`LOP3`, `HADD2`, shifts) | 48 | 8.0% |
+| address/index arithmetic | 51 | 8.5% |
+| loads | 36 | 6.0% |
+
+Two consequences. **Dequant is 8%**, so the five rejected SwiGLU variants
+(int8 per-row, int8 per-64-group, half2 FP32-accumulate, half2 FP16-accumulate,
+half2 inline conversion) were all optimizing 8% of the work — which is why two
+of them were measurably slower. And **Q4_K's asymmetry costs 34.6%**, because
+`scale·q + min` needs a separate `Σx` per token; ggml gets that for free from
+the q8_1 block's `s` field.
+
+Even at 100% issue efficiency, 2.35 instructions/MAC caps this kernel at
+8.60 / 2.35 = **3.66 TFLOP/s**, so **3.85× of the 15.7× gap is provable from the
+instruction mix alone**. The measured 0.89 is a further 4.1× lost to stalls,
+which `ncu` cannot attribute on this machine (`ERR_NVGPUCTRPERM`).
+
+The chunking hypothesis was tested and falsified: halving the prefill chunk to 8
+tokens doubles weight traffic, so a weight-bandwidth-bound kernel would have run
+~2× slower. Measured 7997/8022 ms against 8300 ms at chunk 16 — 4% *faster*.
+Prefill is instruction-bound, not memory-bound.
+
 **That kernel is the same for both models.** It is the gate_up/down/qkv GEMM.
 Porting LFM3 does not touch it, and the gap does not shrink because the model is
 smaller:
