@@ -103,17 +103,15 @@ part. It is why the port is tractable.
 
 Each slice ends in a measurable gate, and no slice lands without one.
 
-1. **Layout from the file.** Replace K2's hand-computed arena offsets with a
-   table derived by walking the GGUF tensor list (offset, type, bytes, 256 B
-   aligned). Gate: the computed table's total matches `1040.82 MiB` and every
-   tensor's `data_offset` is consistent.
+1. **Layout from the file.** ✅ **Landed.** Replace K2's hand-computed arena
+   offsets with a table derived by walking the GGUF tensor list. See the result
+   section below.
 2. **Q6_K GEMV.** Native read, no re-pack. Gate: bit-comparable against a
    reference dequant of one tensor.
 3. **Short-conv layer.** `in_proj` (Q4_K) → 3-way split → depthwise k=7 with a
    6-token rolling cache → `out_proj`. Gate: layer-0 output vs a CPU reference.
-4. **Attention layer.** QKV → QK-norm → partial RoPE (64 dims, precomputed
-   freqs, two thetas) → per-head gate → sliding or full window → out_proj.
-   Gate: same, per layer type.
+4. **Attention layer.** QKV → QK-norm → RoPE → per-head gate → sliding or full
+   window → out_proj. Gate: same, per layer type.
 5. **FFN.** Reuse the existing SwiGLU kernels, with Q6_K on the 12 layers whose
    `down` is Q6_K.
 6. **Layer loop + tokenizer + CLI.** Dispatch on the 24-entry type table.
@@ -122,6 +120,68 @@ Each slice ends in a measurable gate, and no slice lands without one.
 
 Slices 1–2 are model-agnostic and also retire the hardcoded-offset class of bug
 that produced the 12.2 GB DAG offsets and the `--batch 2` corruption.
+
+## Slice 1 result: layout derived from the file
+
+`src/runners/velox_lfm3_layout.h` builds the arena table from the GGUF tensor
+list, and `scripts/gguf_layout_dump.cpp` is its gate (build with
+`scripts/build_layout_dump.ps1`). On `weights/lfm3_q4_k_m.gguf` all fifteen
+checks pass, including two that are cross-checks rather than restatements:
+
+- **conv layers agree with `head_count_kv == 0`** — the classification comes
+  from tensor presence, and the model metadata independently says the same
+  thing.
+- **layer count matches `lfm3.block_count`** — 24, read from the file.
+
+Storage, measured:
+
+| Family | MiB | Notes |
+|---|---:|---|
+| Q4_K nibbles | 606.67 | 128 B per 256 weights |
+| Q4_K params | 94.79 | 20 B per 256 weights |
+| Q6_K native | 356.84 | untouched |
+| F32/F16 | 1.48 | norms, `rope_freqs`, conv taps |
+| **total** | **1059.78** | file tensors are 1040.82 |
+
+The 18.96 MiB (1.8%) delta is Q4_K's parameter representation. ggml packs eight
+6-bit scales and eight 6-bit mins into 12 bytes per block; the layout stores them
+unpacked as `sc[8]` + `m[8]` (16 B) next to `d` and `dmin` (4 B), so the kernel
+computes `(d*sc)*q - (dmin*m)` in fp32 exactly as ggml does, with no
+re-quantization and no bit-twiddling in the inner loop. K2 instead re-quantizes
+each 64-group onto a fresh 4-bit grid with an fp16 scale; that is lossy, and it
+is not acceptable here because token parity is the port's gate. The cost is
+1.8% more bytes, and decode is bandwidth-bound, so the trade is explicit.
+
+Verified neutral for K2: `velox_gguf.h` was extracted from the K2 runner and
+extended with a metadata table, and the layer-0 fingerprint is still
+`sum=0.380322`.
+
+## Hyperparameters, read from the file
+
+Nothing here should become a constant in the runner:
+
+| Key | Value |
+|---|---|
+| `lfm3.block_count` | 24 |
+| `lfm3.embedding_length` | 2048 |
+| `lfm3.feed_forward_length` | 7680 |
+| `lfm3.attention.head_count` | 16 |
+| `lfm3.attention.head_count_kv` | `[0,0,4,0,4,...]` (0 = no attention) |
+| `lfm3.attention.key_length` / `value_length` | 128 / 128 |
+| `lfm3.attention.sliding_window` | 256 |
+| `lfm3.attention.sliding_window_pattern` | 24 bools, true on 4,8,12,16,20 |
+| `lfm3.rope.freq_base` | 1e6 |
+| `lfm3.rope.freq_base_swa` | 1e4 |
+| `lfm3.rope.dimension_count` | **128** |
+| `lfm3.attention.layer_norm_rms_epsilon` | 1e-5 |
+| `lfm3.shortconv.l_cache` | 7 |
+| `lfm3.context_length` | 262144 |
+
+**Open question for slice 4.** The earlier survey said "partial RoPE, 64 of 128
+dims", taken from the HF config. The GGUF says `rope.dimension_count = 128` and
+`rope_freqs.weight` has 64 entries — 64 frequencies, which is what a *full*
+128-dim rotation needs (one per pair). Those two readings disagree, and slice 4
+must settle it against llama.cpp's implementation rather than assume either.
 
 ## What is deliberately not in scope
 
