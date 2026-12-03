@@ -37,7 +37,7 @@ static float cpu_q6k_weight(const uint8_t* b, int k) {
     const int l = is * 16 + d;
     const uint8_t qlb = b[n * 64 + l + ((which & 1) ? 32 : 0)];
     const uint8_t qhb = b[128 + n * 32 + l];
-    const int q = ((qlb >> ((which & 1) ? 4 : 0)) & 0x0F) | (((qhb >> (which * 2)) & 3) << 4);
+    const int q = ((qlb >> ((which >> 1) ? 4 : 0)) & 0x0F) | (((qhb >> (which * 2)) & 3) << 4);
     const int8_t sc = (int8_t)b[192 + h];
     return dv * (float)sc * (float)(q - 32);
 }

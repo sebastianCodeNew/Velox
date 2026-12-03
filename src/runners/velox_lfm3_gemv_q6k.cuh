@@ -59,7 +59,7 @@ __global__ void velox_lfm3_dequant_q6k_kernel(
 
     const uint8_t qlb = ql[n * 64 + l + ((which & 1) ? 32 : 0)];
     const uint8_t qhb = qh[n * 32 + l];
-    const int q = ((qlb >> ((which & 1) ? 4 : 0)) & 0x0F)
+    const int q = ((qlb >> ((which >> 1) ? 4 : 0)) & 0x0F)
                 | (((qhb >> (which * 2)) & 0x03) << 4);
     out[idx] = dv * (float)sc[h] * (float)(q - 32);
 }
@@ -100,7 +100,7 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q6k_kernel(
         const int l0 = is * 16 + sub * 8;
         const uint8_t* qlp = ql + n * 64 + l0 + ((which & 1) ? 32 : 0);
         const uint8_t* qhp = qh + n * 32 + l0;
-        const int shift = (which & 1) ? 4 : 0;
+        const int shift = (which >> 1) ? 4 : 0;
         const int qshift = which * 2;
 
         #pragma unroll
