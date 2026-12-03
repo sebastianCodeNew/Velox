@@ -65,6 +65,7 @@ int main(int argc, char** argv) {
     memcpy(cur_t->data, cur.data(), cur.size()*sizeof(float));
 
     ggml_tensor* an = ggml_rms_norm(ctx, cur_t, 1e-5f);
+    ggml_tensor* an_raw = an;
     an = ggml_mul(ctx, an, w_an2);
     ggml_tensor* q = ggml_mul_mat(ctx, wq2, an);
     ggml_tensor* q3 = ggml_reshape_3d(ctx, q, 128, 16, n_tokens);
@@ -78,6 +79,9 @@ int main(int argc, char** argv) {
         FILE* fa = fopen("an_ref.bin", "wb");
         fwrite(an->data, sizeof(float), ggml_nelements(an), fa);
         fclose(fa);
+        FILE* fr = fopen("an_raw.bin", "wb");
+        fwrite(an_raw->data, sizeof(float), ggml_nelements(an_raw), fr);
+        fclose(fr);
         FILE* fq = fopen("q_ref.bin", "wb");
         fwrite(q->data, sizeof(float), ggml_nelements(q), fq);
         fclose(fq);
