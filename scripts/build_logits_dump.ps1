@@ -11,7 +11,7 @@ $dllDir = "$root\tools\llama-cpp-cuda"
 New-Item -ItemType Directory -Force -Path $inc | Out-Null
 
 $headers = @{
-    'llama.h'        = "src/llama.h"
+    'llama.h'        = "include/llama.h"
     'ggml.h'         = "ggml/include/ggml.h"
     'ggml-cpu.h'     = "ggml/include/ggml-cpu.h"
     'ggml-backend.h' = "ggml/include/ggml-backend.h"

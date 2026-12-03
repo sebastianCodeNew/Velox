@@ -52,3 +52,6 @@ prefill_*.log
 
 # Third-party benchmark data, fetched by benchmarks/fetch_bfcl_data.py
 /eval/
+
+/scripts/*.dll
+/scripts/*.exe
