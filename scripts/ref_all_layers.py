@@ -84,6 +84,7 @@ rope_freqs = get("rope_freqs.weight")
 raw = np.fromfile("my_layers.bin", dtype=np.float32)
 ref = raw.reshape(5, 24, 2048)
 emb = get("token_embd.weight")
+on = get("output_norm.weight")
 tokens = [597, 5205, 302, 3980, 355]
 T = 5
 
@@ -152,9 +153,11 @@ for il in range(24):
         co=np.zeros_like(bx)
         for t in range(T): co[t]=(bxf[t:t+7]*conv).sum(0)
         op=rms((c*co)@out_proj.T,pan); cur=ffn(prev+op, il)
+        if il+1 in (5,6,7,8,9,10): np.array(rms(cur[-1],on),dtype=np.float32).tofile(f"n{il+1}.bin")
         d=np.abs(cur-ref[:,il]).max()
         print(f"layer {il:2d} conv  max_abs {d:.3e}")
     else:
         cur=attn_layer(cur, il, is_swa)
+        if il+1 in (5,6,7,8,9,10): np.array(rms(cur[-1],on),dtype=np.float32).tofile(f"n{il+1}.bin")
         d=np.abs(cur-ref[:,il]).max()
         print(f"layer {il:2d} attn{' swa' if is_swa else '    '} max_abs {d:.3e}")
