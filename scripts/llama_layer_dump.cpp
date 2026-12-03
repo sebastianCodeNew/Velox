@@ -34,9 +34,9 @@ static bool eval_cb(ggml_tensor* t, bool ask, void* ud) {
             size_t n = ggml_nelements(in);
             std::vector<float> buf(n);
             ggml_backend_tensor_get(in, buf.data(), 0, n * sizeof(float));
-            char nm[64];
-            snprintf(nm, sizeof(nm), "ssmconv.in%d-%d", s, my);
-            g_captured.push_back({nm, std::move(buf)});
+            char nm2[64];
+            snprintf(nm2, sizeof(nm2), "ssmconv.in%d-%d", s, my);
+            g_captured.push_back({nm2, std::move(buf)});
         }
     }
     // Capture the first few MUL nodes with output [2048,5] (bx = b*x, then c*conv_out).
