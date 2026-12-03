@@ -24,6 +24,21 @@ static bool eval_cb(ggml_tensor* t, bool ask, void* ud) {
             g_captured.push_back({t->name, std::move(buf)});
         }
     }
+    // Capture the ssm_conv input (bx) and weight, tagged by op.
+    if (t->op == GGML_OP_SSM_CONV) {
+        static int ssm_idx = 0;
+        int my = ssm_idx++;
+        for (int s = 0; s < 2; ++s) {
+            ggml_tensor* in = t->src[s];
+            if (!in) continue;
+            size_t n = ggml_nelements(in);
+            std::vector<float> buf(n);
+            ggml_backend_tensor_get(in, buf.data(), 0, n * sizeof(float));
+            char nm[64];
+            snprintf(nm, sizeof(nm), "ssmconv.in%d-%d", s, my);
+            g_captured.push_back({nm, std::move(buf)});
+        }
+    }
     return true;
 }
 
