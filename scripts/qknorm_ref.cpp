@@ -88,7 +88,7 @@ int main(int argc, char** argv) {
         int32_t pv[64]; for (int i = 0; i < n_tokens; ++i) pv[i] = i;
         memcpy(pos->data, pv, sizeof(int32_t) * n_tokens);
     }
-    ggml_tensor* qr = ggml_rope(ctx, qn, pos, 128, GGML_ROPE_TYPE_NEOX);
+    ggml_tensor* qr = ggml_rope_ext(ctx, qn, pos, nullptr, 128, GGML_ROPE_TYPE_NEOX, 0, 1e6, 1.0, 0, 1.0, 0, 0);
 
     ggml_build_forward_expand(gf, qr);
     ggml_graph_compute_with_ctx(ctx, gf, 4);
