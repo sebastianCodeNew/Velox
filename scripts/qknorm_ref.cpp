@@ -82,8 +82,15 @@ int main(int argc, char** argv) {
     ggml_tensor* q3 = ggml_reshape_3d(ctx, q, 128, 16, n_tokens);
     ggml_tensor* qn = ggml_rms_norm(ctx, q3, 1e-5f);
     qn = ggml_mul(ctx, qn, wqn2);
+    // RoPE (NEOX, full 128 dims).
+    ggml_tensor* pos = ggml_new_tensor_1d(ctx, GGML_TYPE_I32, n_tokens);
+    {
+        int32_t pv[64]; for (int i = 0; i < n_tokens; ++i) pv[i] = i;
+        memcpy(pos->data, pv, sizeof(int32_t) * n_tokens);
+    }
+    ggml_tensor* qr = ggml_rope(ctx, qn, pos, 128, GGML_ROPE_TYPE_NEOX);
 
-    ggml_build_forward_expand(gf, qn);
+    ggml_build_forward_expand(gf, qr);
     ggml_graph_compute_with_ctx(ctx, gf, 4);
 
     {
@@ -93,13 +100,16 @@ int main(int argc, char** argv) {
         FILE* fq = fopen("q_ref.bin", "wb");
         fwrite(q->data, sizeof(float), ggml_nelements(q), fq);
         fclose(fq);
+        FILE* fr = fopen("qr_ref.bin", "wb");
+        fwrite(qr->data, sizeof(float), ggml_nelements(qr), fr);
+        fclose(fr);
     }
 
     FILE* fo = fopen(out, "wb");
     if (!fo) { fprintf(stderr, "open out failed\n"); return 2; }
-    fwrite(qn->data, sizeof(float), ggml_nelements(qn), fo);
+    fwrite(qr->data, sizeof(float), ggml_nelements(qr), fo);
     fclose(fo);
-    fprintf(stderr, "wrote %zu floats\n", ggml_nelements(qn));
+    fprintf(stderr, "wrote %zu floats\n", ggml_nelements(qr));
 
     ggml_free(ctx);
     llama_model_free(m);
