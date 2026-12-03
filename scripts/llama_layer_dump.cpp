@@ -39,6 +39,29 @@ static bool eval_cb(ggml_tensor* t, bool ask, void* ud) {
             g_captured.push_back({nm, std::move(buf)});
         }
     }
+    // Capture the first few MUL nodes with output [2048,5] (bx = b*x, then c*conv_out).
+    if (t->op == GGML_OP_MUL && t->ne[0] == 2048 && t->ne[1] == 5) {
+        static int mul_idx = 0;
+        int my = mul_idx++;
+        if (my < 2) {
+            for (int s = 0; s < 2; ++s) {
+                ggml_tensor* in = t->src[s];
+                if (!in) continue;
+                size_t n = ggml_nelements(in);
+                std::vector<float> buf(n);
+                ggml_backend_tensor_get(in, buf.data(), 0, n * sizeof(float));
+                char nm[64];
+                snprintf(nm, sizeof(nm), "mul%d.in%d", my, s);
+                g_captured.push_back({nm, std::move(buf)});
+            }
+            size_t n = ggml_nelements(t);
+            std::vector<float> buf(n);
+            ggml_backend_tensor_get(t, buf.data(), 0, n * sizeof(float));
+            char nm[64];
+            snprintf(nm, sizeof(nm), "mul%d.out", my);
+            g_captured.push_back({nm, std::move(buf)});
+        }
+    }
     return true;
 }
 
