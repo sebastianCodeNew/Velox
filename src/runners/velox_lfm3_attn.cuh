@@ -93,10 +93,9 @@ __global__ void __launch_bounds__(128) velox_lfm3_qk_norm_rope_kernel(
 // Arithmetic mirrors llama.cpp's ggml-cuda fattn-vec path on CUDA (where
 // V_DOT2_F32_F16_AVAILABLE is undefined):
 //   Q  : float2, *= scale in F32
-//   KQ : ggml_cuda_mad(float&, half2 K, float2 Q)
-//        = float2 t = __half22float2(K); acc += t.x*Q.x + t.y*Q.y
+//   KQ : F32 Q dot against F16 K, widening K before the multiply
 //   P  : expf in float
-//   VKQ: float2 per thread, VKQ += V_half2 * P  (F32 accumulate)
+//   VKQ: F32 accumulate over the F16 V cache
 //   out: per-thread partial, divided by KQ_sum (float)
 __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
     const float* __restrict__ q,
@@ -122,6 +121,9 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
     const float* __restrict__ qf = q + (size_t)h * head_dim;
 
     // Phase 1: scores, four warps each taking every fourth position.
+    // F32 Q dot against F16 K, widening each K element before the multiply.
+    // (The half2-product variant -- __half22float2(K*Q) -- was measured and
+    // regressed 256-token parity from 209/252 to 131/252, so it is not used.)
     for (int idx = warp; idx < n; idx += 4) {
         const int i = lo + idx;
         const __half* __restrict__ ki = K + ((size_t)kvh * max_seq + i) * head_dim;
