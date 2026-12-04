@@ -342,4 +342,25 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_batch_kernel(
     out[((size_t)t_tok * n_head + h) * head_dim + t] = o;
 }
 
+// Scatter N F32 K/V rows into the F16 KV cache at positions pos0..pos0+N-1.
+// src: [N][n_kv][head_dim] floats; dst: F16 cache [(n_kv*max_seq+pos)*head_dim].
+// One block per (token, head), 128 threads = head_dim.
+__global__ void __launch_bounds__(128) velox_lfm3_f32_to_f16_batch_kernel(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    int n_kv,
+    int max_seq,
+    int pos0,
+    int head_dim,
+    int n_tokens)
+{
+    const int t_tok = blockIdx.x;
+    const int h = blockIdx.y;
+    const int t = threadIdx.x;
+    if (t_tok >= n_tokens || t >= head_dim) return;
+    const int pos = pos0 + t_tok;
+    dst[((size_t)h * max_seq + pos) * head_dim + t] =
+        __float2half_rn(src[((size_t)t_tok * n_kv + h) * head_dim + t]);
+}
+
 #endif // VELOX_LFM3_ATTN_CUH

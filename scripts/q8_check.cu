@@ -242,6 +242,44 @@ int main(int argc, char** argv) {
             }
             printf("batched qk-norm+rope N=%d vs sequential: max_abs %.3e  %s\n", N, mxq, mxq < 1e-5 ? "PASS" : "FAIL");
             cudaFree(dq); cudaFree(dk); cudaFree(dK); cudaFree(dqn); cudaFree(dkn); cudaFree(dcos); cudaFree(dsin);
+
+            // --- Batched KV store vs sequential -------------------------
+            {
+                const int nkv = 4, hd = 128, ms = 64;
+                std::vector<float> hsrc((size_t)N * nkv * hd);
+                for (size_t i = 0; i < hsrc.size(); ++i) hsrc[i] = 0.1f * sinf(0.03f * (float)i);
+                float* dsrc = nullptr;
+                __half *dK = nullptr;
+                cudaMalloc(&dsrc, hsrc.size()*sizeof(float));
+                cudaMalloc(&dK, (size_t)nkv * ms * hd * sizeof(__half));
+                cudaMemset(dK, 0, (size_t)nkv * ms * hd * sizeof(__half));
+                cudaMemcpy(dsrc, hsrc.data(), hsrc.size()*sizeof(float), cudaMemcpyHostToDevice);
+                const int pos0 = 0;
+
+                velox_lfm3_f32_to_f16_batch_kernel<<<dim3(N, nkv), 128>>>(
+                    dsrc, dK, nkv, ms, pos0, hd, N);
+                cudaDeviceSynchronize();
+                std::vector<__half> gotk((size_t)nkv * ms * hd);
+                cudaMemcpy(gotk.data(), dK, gotk.size()*sizeof(__half), cudaMemcpyDeviceToHost);
+
+                cudaMemset(dK, 0, (size_t)nkv * ms * hd * sizeof(__half));
+                for (int t = 0; t < N; ++t) {
+                    cudaMemcpy(dsrc, hsrc.data()+(size_t)t*nkv*hd, (size_t)nkv*hd*sizeof(float), cudaMemcpyHostToDevice);
+                    velox_lfm3_f32_to_f16_kernel<<<nkv, 128>>>(
+                        dsrc, dK, nkv, ms, pos0+t, hd);
+                    cudaDeviceSynchronize();
+                }
+                std::vector<__half> refk((size_t)nkv * ms * hd);
+                cudaMemcpy(refk.data(), dK, refk.size()*sizeof(__half), cudaMemcpyDeviceToHost);
+
+                double mxk = 0;
+                for (size_t i = 0; i < gotk.size(); ++i) {
+                    const double a = __half2float(gotk[i]), b = __half2float(refk[i]);
+                    mxk = fmax(mxk, fabs(a-b));
+                }
+                printf("batched kv store N=%d vs sequential: max_abs %.3e  %s\n", N, mxk, mxk < 1e-5 ? "PASS" : "FAIL");
+                cudaFree(dsrc); cudaFree(dK);
+            }
         }
     }
 
