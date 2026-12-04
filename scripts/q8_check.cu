@@ -6,6 +6,7 @@
 #include "../src/runners/velox_lfm3_layout.h"
 #include "../src/runners/velox_lfm3_q8_1.cuh"
 #include "../src/runners/velox_lfm3_gemv.cuh"
+#include "../src/runners/velox_lfm3_gemv_q6k.cuh"
 
 #include <cstdio>
 #include <cstdlib>
@@ -85,6 +86,60 @@ int main(int argc, char** argv) {
         for (size_t i = 0; i < g.size(); ++i) mx = fmax(mx, fabs((double)g[i] - r[i]));
     }
     printf("batched GEMM N=%d vs sequential: max_abs %.3e  %s\n", N, mx, mx < 1e-5 ? "PASS" : "FAIL");
+
+    // --- Q6_K batched vs sequential -----------------------------------
+    const GgufTensorEntry* te6 = win32_gguf_find_tensor(&map, "blk.2.attn_v.weight");
+    if (te6) {
+        const int cols6 = (int)te6->dims[0], rows6 = (int)te6->dims[1];
+        const size_t bytes6 = (size_t)rows6 * (cols6 / 256) * 210;
+        uint8_t* dblk = nullptr;
+        float* dy6 = nullptr;
+        cudaMalloc(&dblk, bytes6);
+        cudaMalloc(&dy6, (size_t)rows6 * sizeof(float));
+        cudaMemcpy(dblk, map.base_ptr + map.tensor_data_start + te6->offset, bytes6, cudaMemcpyHostToDevice);
+
+        std::vector<float> hx6((size_t)N * cols6);
+        for (int i = 0; i < N * cols6; ++i)
+            hx6[i] = 0.7f * sinf(0.017f * (float)i) + 0.3f * cosf(0.031f * (float)i);
+        float* dx6 = nullptr;
+        int8_t *dxq6 = nullptr, *dxq6_batch = nullptr;
+        __half *dxd6 = nullptr, *dxd6_batch = nullptr;
+        float* dy6_batch = nullptr;
+        cudaMalloc(&dx6, (size_t)N * cols6 * sizeof(float));
+        cudaMalloc(&dxq6, cols6); cudaMalloc(&dxd6, (cols6 / 32) * sizeof(__half));
+        cudaMalloc(&dxq6_batch, (size_t)N * cols6);
+        cudaMalloc(&dxd6_batch, (size_t)N * (cols6 / 32) * sizeof(__half));
+        cudaMalloc(&dy6_batch, (size_t)N * rows6 * sizeof(float));
+        cudaMemcpy(dx6, hx6.data(), (size_t)N * cols6 * sizeof(float), cudaMemcpyHostToDevice);
+
+        const int qb6 = (cols6 / 32 + 7) / 8;
+        velox_lfm3_quantize_q8_1_batch_kernel<<<qb6, 256>>>(dx6, dxq6_batch, dxd6_batch, cols6, N);
+        velox_lfm3_gemm_q6k_kernel<<<(rows6 + 3) / 4, 128>>>(dblk, dxq6_batch, dxd6_batch, dy6_batch, rows6, cols6, N);
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) { printf("batched q6k error: %s\n", cudaGetErrorString(err)); return 2; }
+        std::vector<float> got6((size_t)N * rows6);
+        cudaMemcpy(got6.data(), dy6_batch, (size_t)N * rows6 * sizeof(float), cudaMemcpyDeviceToHost);
+
+        std::vector<float> ref6((size_t)N * rows6);
+        for (int t = 0; t < N; ++t) {
+            cudaMemcpy(dx6, hx6.data() + (size_t)t * cols6, (size_t)cols6 * sizeof(float), cudaMemcpyHostToDevice);
+            velox_lfm3_quantize_q8_1_kernel<<<qb6, 256>>>(dx6, dxq6, dxd6, cols6);
+            velox_lfm3_gemv_q6k_kernel<<<(rows6 + 3) / 4, 128>>>(dblk, dxq6, dxd6, dy6, rows6, cols6);
+            cudaDeviceSynchronize();
+            cudaMemcpy(ref6.data() + (size_t)t * rows6, dy6, (size_t)rows6 * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+        double mx6 = 0;
+        for (int t = 0; t < N; ++t) {
+            std::vector<float> g(got6.begin() + (size_t)t * rows6, got6.begin() + (size_t)(t + 1) * rows6);
+            std::vector<float> r(ref6.begin() + (size_t)t * rows6, ref6.begin() + (size_t)(t + 1) * rows6);
+            printf("  Q6_K token %d  cos %.9f\n", t, cos_sim(g, r));
+            for (size_t i = 0; i < g.size(); ++i) mx6 = fmax(mx6, fabs((double)g[i] - r[i]));
+        }
+        printf("batched Q6_K GEMM N=%d vs sequential: max_abs %.3e  %s\n", N, mx6, mx6 < 1e-5 ? "PASS" : "FAIL");
+        mx = fmax(mx, mx6);
+        cudaFree(dblk); cudaFree(dy6); cudaFree(dx6); cudaFree(dxq6); cudaFree(dxd6);
+        cudaFree(dxq6_batch); cudaFree(dxd6_batch); cudaFree(dy6_batch);
+    }
 
     cudaFree(dw); cudaFree(dp); cudaFree(dy); cudaFree(dx);
     cudaFree(dxq); cudaFree(dxd); cudaFree(dxq_batch); cudaFree(dxd_batch); cudaFree(dy_batch);
