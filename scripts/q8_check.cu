@@ -7,6 +7,7 @@
 #include "../src/runners/velox_lfm3_q8_1.cuh"
 #include "../src/runners/velox_lfm3_gemv.cuh"
 #include "../src/runners/velox_lfm3_gemv_q6k.cuh"
+#include "../src/runners/velox_lfm3_attn.cuh"
 
 #include <cstdio>
 #include <cstdlib>
@@ -143,6 +144,52 @@ int main(int argc, char** argv) {
 
     cudaFree(dw); cudaFree(dp); cudaFree(dy); cudaFree(dx);
     cudaFree(dxq); cudaFree(dxd); cudaFree(dxq_batch); cudaFree(dxd_batch); cudaFree(dy_batch);
+
+    // --- Batched attention vs sequential --------------------------------
+    {
+        const int n_head = 16, n_kv = 4, hd = 128, max_seq = 64;
+        std::vector<float> hq((size_t)N * n_head * hd);
+        std::vector<__half> hk((size_t)n_kv * max_seq * hd), hv((size_t)n_kv * max_seq * hd);
+        for (size_t i = 0; i < hq.size(); ++i) hq[i] = 0.1f * sinf(0.03f * (float)i);
+        for (size_t i = 0; i < hk.size(); ++i) { hk[i] = __float2half_rn(0.1f * cosf(0.02f*(float)i)); hv[i] = __float2half_rn(0.1f * sinf(0.04f*(float)i)); }
+        float *dq = nullptr, *dout = nullptr, *dout_batch = nullptr;
+        __half *dK = nullptr, *dV = nullptr;
+        cudaMalloc(&dq, hq.size() * sizeof(float));
+        cudaMalloc(&dK, hk.size() * sizeof(__half));
+        cudaMalloc(&dV, hv.size() * sizeof(__half));
+        cudaMalloc(&dout, (size_t)n_head * hd * sizeof(float));
+        cudaMalloc(&dout_batch, (size_t)N * n_head * hd * sizeof(float));
+        cudaMemcpy(dq, hq.data(), hq.size() * sizeof(float), cudaMemcpyHostToDevice);
+        cudaMemcpy(dK, hk.data(), hk.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        cudaMemcpy(dV, hv.data(), hv.size() * sizeof(__half), cudaMemcpyHostToDevice);
+        const float sc = 1.0f / sqrtf((float)hd);
+        const int lo = 0;
+
+        velox_lfm3_attn_batch_kernel<<<dim3(n_head, N), 128, (N + 1) * sizeof(float)>>>(
+            dq, dK, dV, dout_batch, n_head, n_kv, hd, max_seq, lo, N, sc);
+        err = cudaDeviceSynchronize();
+        if (err != cudaSuccess) { printf("attn batch error: %s\n", cudaGetErrorString(err)); return 2; }
+        std::vector<float> gotb((size_t)N * n_head * hd);
+        cudaMemcpy(gotb.data(), dout_batch, gotb.size() * sizeof(float), cudaMemcpyDeviceToHost);
+
+        std::vector<float> refs((size_t)N * n_head * hd);
+        for (int t = 0; t < N; ++t) {
+            velox_lfm3_attn_kernel<<<n_head, 128, (t + 1) * sizeof(float)>>>(
+                dq + (size_t)t * n_head * hd, dK, dV, dout, n_head, n_kv, hd, max_seq, lo, t + 1, sc);
+            cudaDeviceSynchronize();
+            cudaMemcpy(refs.data() + (size_t)t * n_head * hd, dout, (size_t)n_head * hd * sizeof(float), cudaMemcpyDeviceToHost);
+        }
+        double mxa = 0;
+        for (int t = 0; t < N; ++t) {
+            std::vector<float> g(gotb.begin() + (size_t)t * n_head * hd, gotb.begin() + (size_t)(t + 1) * n_head * hd);
+            std::vector<float> r(refs.begin() + (size_t)t * n_head * hd, refs.begin() + (size_t)(t + 1) * n_head * hd);
+            printf("  attn token %d  cos %.9f\n", t, cos_sim(g, r));
+            for (size_t i = 0; i < g.size(); ++i) mxa = fmax(mxa, fabs((double)g[i] - r[i]));
+        }
+        printf("batched attention N=%d vs sequential: max_abs %.3e  %s\n", N, mxa, mxa < 1e-5 ? "PASS" : "FAIL");
+        cudaFree(dq); cudaFree(dK); cudaFree(dV); cudaFree(dout); cudaFree(dout_batch);
+    }
+
     win32_gguf_close(&map);
     return mx < 1e-5 ? 0 : 1;
 }

@@ -212,4 +212,79 @@ __global__ void __launch_bounds__(128) velox_lfm3_f32_to_f16_kernel(
         __float2half_rn(src[(size_t)h * head_dim + t]);
 }
 
+// Batched decode attention: N query tokens, one block per (head, token).
+// Q: [N][n_head][head_dim] floats; K/V: F16 cache [(n_kv*max_seq+pos)*head_dim].
+// Token t attends to positions lo..lo+t (causal within the batch).
+// s_scores is dynamic shared memory, (t+1) floats.
+__global__ void __launch_bounds__(128) velox_lfm3_attn_batch_kernel(
+    const float* __restrict__ q,
+    const __half* __restrict__ K,
+    const __half* __restrict__ V,
+    float* __restrict__ out,
+    int n_head,
+    int n_kv,
+    int head_dim,
+    int max_seq,
+    int lo,
+    int n_tokens,
+    float scale)
+{
+    extern __shared__ float s_scores[];
+    const int h = blockIdx.x;
+    const int t_tok = blockIdx.y;
+    const int t = threadIdx.x;
+    const int warp = t >> 5, lane = t & 31;
+    const int kvh = h / (n_head / n_kv);
+    const float* __restrict__ qf = q + ((size_t)t_tok * n_head + h) * head_dim;
+    const int n = t_tok + 1;  // causal: token t_tok sees positions 0..t_tok
+
+    // Phase 1: scores.
+    for (int idx = warp; idx < n; idx += 4) {
+        const int i = lo + idx;
+        const __half* __restrict__ ki = K + ((size_t)kvh * max_seq + i) * head_dim;
+        float a = 0.0f;
+        #pragma unroll
+        for (int d = 0; d < 4; ++d) {
+            const int dim = lane * 4 + d;
+            a += qf[dim] * __half2float(ki[dim]);
+        }
+        for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
+        if (lane == 0) s_scores[idx] = a * scale;
+    }
+    __syncthreads();
+
+    // Phase 2: softmax.
+    float mx = -INFINITY;
+    for (int idx = t; idx < n; idx += 128) mx = fmaxf(mx, s_scores[idx]);
+    for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
+    __shared__ float s_max[4];
+    if (lane == 0) s_max[warp] = mx;
+    __syncthreads();
+    if (t == 0) s_max[0] = fmaxf(fmaxf(s_max[0], s_max[1]), fmaxf(s_max[2], s_max[3]));
+    __syncthreads();
+    const float m = s_max[0];
+
+    float sum = 0.0f;
+    for (int idx = t; idx < n; idx += 128) {
+        const float e = expf(s_scores[idx] - m);
+        s_scores[idx] = e;
+        sum += e;
+    }
+    for (int off = 16; off > 0; off >>= 1) sum += __shfl_down_sync(0xffffffffu, sum, off);
+    __shared__ float s_sum[4];
+    if (lane == 0) s_sum[warp] = sum;
+    __syncthreads();
+    if (t == 0) s_sum[0] = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
+    __syncthreads();
+    for (int idx = t; idx < n; idx += 128) s_scores[idx] = s_scores[idx] / s_sum[0];
+    __syncthreads();
+
+    // Phase 3: weighted V.
+    const __half* __restrict__ vlo = V + ((size_t)kvh * max_seq + lo) * head_dim;
+    float o = 0.0f;
+    for (int idx = 0; idx < n; ++idx)
+        o += s_scores[idx] * __half2float(vlo[(size_t)idx * head_dim + t]);
+    out[((size_t)t_tok * n_head + h) * head_dim + t] = o;
+}
+
 #endif // VELOX_LFM3_ATTN_CUH
