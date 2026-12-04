@@ -86,12 +86,22 @@ __global__ void __launch_bounds__(128) velox_lfm3_qk_norm_rope_kernel(
 }
 
 // Decode attention, one block per query head.
-// K/V cache layout: [(n_kv * max_seq + pos) * head_dim + dim].
+// K/V cache layout: [(n_kv * max_seq + pos) * head_dim + dim], stored as F16
+// to match llama.cpp's default KV cache type (GGML_TYPE_F16).
 // s_scores is dynamic shared memory, n floats (n = number of positions).
+//
+// Arithmetic mirrors llama.cpp's ggml-cuda fattn-vec path on CUDA (where
+// V_DOT2_F32_F16_AVAILABLE is undefined):
+//   Q  : float -> half2, then *= make_half2(scale, scale)   (half2 multiply)
+//   KQ : ggml_cuda_mad(float&, half2 K, half2 Q)
+//        = float2 t = __half22float2(K*Q); acc += t.x + t.y
+//   P  : expf in float, stored to shared as half
+//   VKQ: half2 accumulator, VKQ += V_half2 * P_half2
+//   out: float(VKQ) summed over warps, divided by KQ_sum (float)
 __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
     const float* __restrict__ q,
-    const float* __restrict__ K,
-    const float* __restrict__ V,
+    const __half* __restrict__ K,
+    const __half* __restrict__ V,
     float* __restrict__ out,
     int n_head,
     int n_kv,
@@ -106,17 +116,20 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
     const int t = threadIdx.x;
     const int warp = t >> 5, lane = t & 31;
     const int kvh = h / (n_head / n_kv);
-    const float* __restrict__ qh = q + (size_t)h * head_dim;
+    // On CUDA ggml-cuda's fattn-vec keeps Q in float2 (V_DOT2_F32_F16_AVAILABLE
+    // is HIP-only) and only the K/V cache is F16. So: F32 Q dot against F16 K,
+    // with the F16 product widened to F32 before accumulation.
+    const float* __restrict__ qf = q + (size_t)h * head_dim;
 
     // Phase 1: scores, four warps each taking every fourth position.
     for (int idx = warp; idx < n; idx += 4) {
         const int i = lo + idx;
-        const float* __restrict__ ki = K + ((size_t)kvh * max_seq + i) * head_dim;
+        const __half* __restrict__ ki = K + ((size_t)kvh * max_seq + i) * head_dim;
         float a = 0.0f;
         #pragma unroll
         for (int d = 0; d < 4; ++d) {
             const int dim = lane * 4 + d;
-            a += qh[dim] * ki[dim];
+            a += qf[dim] * __half2float(ki[dim]);
         }
         for (int off = 16; off > 0; off >>= 1) a += __shfl_down_sync(0xffffffffu, a, off);
         if (lane == 0) s_scores[idx] = a * scale;
@@ -147,14 +160,16 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
     if (t == 0) s_sum[0] = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
     __syncthreads();
     const float inv = 1.0f / s_sum[0];
-    for (int idx = t; idx < n; idx += 128) s_scores[idx] *= inv;
-    __syncthreads();  // phase 3 reads s_scores written by other threads
+    for (int idx = t; idx < n; idx += 128)
+        s_scores[idx] = s_scores[idx] * inv;
+    __syncthreads();
 
-    // Phase 3: weighted sum of V.
-    const float* __restrict__ vlo = V + ((size_t)kvh * max_seq + lo) * head_dim;
+    // Phase 3: weighted sum of V. Thread t owns the half2 (dim 2t, 2t+1) and
+    // accumulates in half2, exactly like llama.cpp's VKQ register array.
+    const __half* __restrict__ vlo = V + ((size_t)kvh * max_seq + lo) * head_dim;
     float o = 0.0f;
     for (int idx = 0; idx < n; ++idx) {
-        o += s_scores[idx] * vlo[(size_t)idx * head_dim + t];
+        o += s_scores[idx] * __half2float(vlo[(size_t)idx * head_dim + t]);
     }
     out[(size_t)h * head_dim + t] = o;
 }
@@ -172,6 +187,24 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_gate_kernel(
     const float g = gate[h];
     const float s = 1.0f / (1.0f + __expf(-g));
     attn[(size_t)h * head_dim + t] *= s;
+}
+
+// Scatter one F32 K/V row into the F16 KV cache at `pos`.
+// The cache is laid out [n_kv * max_seq + slot] so each head writes a
+// strided row; one block per head, 128 threads = head_dim.
+__global__ void __launch_bounds__(128) velox_lfm3_f32_to_f16_kernel(
+    const float* __restrict__ src,
+    __half* __restrict__ dst,
+    int n_kv,
+    int max_seq,
+    int pos,
+    int head_dim)
+{
+    const int h = blockIdx.x;
+    const int t = threadIdx.x;
+    if (t >= head_dim) return;
+    dst[((size_t)h * max_seq + pos) * head_dim + t] =
+        __float2half_rn(src[(size_t)h * head_dim + t]);
 }
 
 #endif // VELOX_LFM3_ATTN_CUH

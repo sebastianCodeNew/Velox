@@ -54,7 +54,8 @@ struct DevTensor {
 
 static DevTensor g_dev[512];
 
-static float *g_kvcache, *g_convstate;
+static __half *g_kvcache;
+static float *g_convstate;
 static float *g_prev, *g_cur, *g_norm, *g_op, *g_ffn, *g_bcx, *g_y;
 static float *g_q, *g_k, *g_v, *g_attn, *g_gate, *g_logits;
 static float *g_ffn_gate, *g_ffn_up, *g_ffn_h;
@@ -222,8 +223,8 @@ int main(int argc, char** argv) {
 
     upload_all(&map, &L);
     const size_t kv_elems = (size_t)N_LAYER * 2 * N_KV * MAX_SEQ * HEAD_DIM;
-    cudaMalloc(&g_kvcache, kv_elems * sizeof(float));
-    cudaMemset(g_kvcache, 0, kv_elems * sizeof(float));
+    cudaMalloc(&g_kvcache, kv_elems * sizeof(__half));
+    cudaMemset(g_kvcache, 0, kv_elems * sizeof(__half));
     cudaMalloc(&g_convstate, (size_t)N_LAYER * (D_CONV - 1) * N_EMBD * sizeof(float));
     cudaMemset(g_convstate, 0, (size_t)N_LAYER * (D_CONV - 1) * N_EMBD * sizeof(float));
 
@@ -321,12 +322,12 @@ int main(int argc, char** argv) {
                     ct, st, N_HEAD, N_KV, HEAD_DIM, eps);
                 debug_dump_layer(dump_debug, pos, il, "self_attn.q_layernorm", g_q, N_HEAD * HEAD_DIM);
                 debug_dump_layer(dump_debug, pos, il, "self_attn.k_layernorm", g_k, N_KV * HEAD_DIM);
-                float* kc = g_kvcache + ((size_t)il * 2 + 0) * N_KV * MAX_SEQ * HEAD_DIM;
-                float* vc = g_kvcache + ((size_t)il * 2 + 1) * N_KV * MAX_SEQ * HEAD_DIM;
-                for (int h = 0; h < N_KV; ++h) {
-                    cudaMemcpy(kc + ((size_t)h * MAX_SEQ + pos) * HEAD_DIM, g_k + h * HEAD_DIM, HEAD_DIM * sizeof(float), cudaMemcpyDeviceToDevice);
-                    cudaMemcpy(vc + ((size_t)h * MAX_SEQ + pos) * HEAD_DIM, g_v + h * HEAD_DIM, HEAD_DIM * sizeof(float), cudaMemcpyDeviceToDevice);
-                }
+                __half* kc = g_kvcache + ((size_t)il * 2 + 0) * N_KV * MAX_SEQ * HEAD_DIM;
+                __half* vc = g_kvcache + ((size_t)il * 2 + 1) * N_KV * MAX_SEQ * HEAD_DIM;
+                velox_lfm3_f32_to_f16_kernel<<<N_KV, 128>>>(
+                    g_k, kc, N_KV, MAX_SEQ, pos, HEAD_DIM);
+                velox_lfm3_f32_to_f16_kernel<<<N_KV, 128>>>(
+                    g_v, vc, N_KV, MAX_SEQ, pos, HEAD_DIM);
                 const int lo = (is_swa && pos - 256 + 1 > 0) ? pos - 256 + 1 : 0;
                 const int npos = pos - lo + 1;
                 velox_lfm3_attn_kernel<<<N_HEAD, 128, npos * sizeof(float)>>>(g_q, kc, vc, g_attn, N_HEAD, N_KV, HEAD_DIM, MAX_SEQ, lo, npos, scale);
