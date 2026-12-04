@@ -395,8 +395,18 @@ int main(int argc, char** argv) {
     };
 
     int pos = 0;
+    cudaDeviceSynchronize();
+    const auto pt0 = std::chrono::high_resolution_clock::now();
     for (int t : tokens) { decode_step(t, pos); ++pos; }
     cudaDeviceSynchronize();
+    const auto pt1 = std::chrono::high_resolution_clock::now();
+    const double prefill_s = std::chrono::duration<double>(pt1 - pt0).count();
+    if (!tokens.empty()) {
+        const double prefill_tok_s = tokens.size() / prefill_s;
+        fprintf(stderr, "[prefill] %zu tokens in %.3f s = %.2f tok/s (%.1f GB/s)\n",
+                tokens.size(), prefill_s, prefill_tok_s,
+                g_weight_bytes * prefill_tok_s / 1e9);
+    }
 
     if (dump) {
         std::vector<float> h(VOCAB);
