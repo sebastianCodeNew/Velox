@@ -188,6 +188,61 @@ int main(int argc, char** argv) {
         }
         printf("batched attention N=%d vs sequential: max_abs %.3e  %s\n", N, mxa, mxa < 1e-5 ? "PASS" : "FAIL");
         cudaFree(dq); cudaFree(dK); cudaFree(dV); cudaFree(dout); cudaFree(dout_batch);
+
+        // --- Batched QK-norm+RoPE vs sequential -------------------------
+        {
+            const int nh = 16, nkv = 4, hd = 128;
+            std::vector<float> hq((size_t)N * nh * hd), hk((size_t)N * nkv * hd);
+            std::vector<float> hqn(hd), hkn(hd), hcos((size_t)N * hd / 2), hsin((size_t)N * hd / 2);
+            for (size_t i = 0; i < hq.size(); ++i) hq[i] = 0.1f * sinf(0.03f * (float)i);
+            for (size_t i = 0; i < hk.size(); ++i) hk[i] = 0.1f * cosf(0.02f * (float)i);
+            for (int i = 0; i < hd; ++i) { hqn[i] = 1.0f + 0.01f*i; hkn[i] = 1.0f + 0.01f*i; }
+            for (int t = 0; t < N; ++t) for (int i = 0; i < hd/2; ++i) { hcos[t*(hd/2)+i] = cosf(0.1f*t*i); hsin[t*(hd/2)+i] = sinf(0.1f*t*i); }
+            float *dq = nullptr, *dk = nullptr;
+            __half *dK = nullptr;
+            cudaMalloc(&dq, hq.size()*sizeof(float)); cudaMalloc(&dk, hk.size()*sizeof(float));
+            cudaMalloc(&dK, hk.size()*sizeof(__half));
+            cudaMemcpy(dq, hq.data(), hq.size()*sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dk, hk.data(), hk.size()*sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dK, hk.data(), hk.size()*sizeof(__half), cudaMemcpyHostToDevice);
+            // weights
+            float *dqn = nullptr, *dkn = nullptr, *dcos = nullptr, *dsin = nullptr;
+            cudaMalloc(&dqn, hd*sizeof(float)); cudaMalloc(&dkn, hd*sizeof(float));
+            cudaMalloc(&dcos, hcos.size()*sizeof(float)); cudaMalloc(&dsin, hsin.size()*sizeof(float));
+            cudaMemcpy(dqn, hqn.data(), hd*sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dkn, hkn.data(), hd*sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dcos, hcos.data(), hcos.size()*sizeof(float), cudaMemcpyHostToDevice);
+            cudaMemcpy(dsin, hsin.data(), hsin.size()*sizeof(float), cudaMemcpyHostToDevice);
+
+            // batched
+            velox_lfm3_qk_norm_rope_batch_kernel<<<dim3(nh+nkv, N), 128>>>(
+                dq, dk, dqn, dkn, dcos, dsin, nh, nkv, hd, N, 1e-5f);
+            cudaDeviceSynchronize();
+            std::vector<float> gotq((size_t)N*nh*hd), gotk((size_t)N*nkv*hd);
+            cudaMemcpy(gotq.data(), dq, gotq.size()*sizeof(float), cudaMemcpyDeviceToHost);
+            cudaMemcpy(gotk.data(), dk, gotk.size()*sizeof(float), cudaMemcpyDeviceToHost);
+
+            // sequential
+            std::vector<float> refq((size_t)N*nh*hd), refk((size_t)N*nkv*hd);
+            for (int t = 0; t < N; ++t) {
+                cudaMemcpy(dq, hq.data()+(size_t)t*nh*hd, (size_t)nh*hd*sizeof(float), cudaMemcpyHostToDevice);
+                cudaMemcpy(dk, hk.data()+(size_t)t*nkv*hd, (size_t)nkv*hd*sizeof(float), cudaMemcpyHostToDevice);
+                velox_lfm3_qk_norm_rope_kernel<<<nh+nkv, 128>>>(
+                    dq, dk, dqn, dkn, dcos+(size_t)t*(hd/2), dsin+(size_t)t*(hd/2), nh, nkv, hd, 1e-5f);
+                cudaDeviceSynchronize();
+                cudaMemcpy(refq.data()+(size_t)t*nh*hd, dq, (size_t)nh*hd*sizeof(float), cudaMemcpyDeviceToHost);
+                cudaMemcpy(refk.data()+(size_t)t*nkv*hd, dk, (size_t)nkv*hd*sizeof(float), cudaMemcpyDeviceToHost);
+            }
+            double mxq = 0;
+            for (int t = 0; t < N; ++t) {
+                std::vector<float> g(gotq.begin()+(size_t)t*nh*hd, gotq.begin()+(size_t)(t+1)*nh*hd);
+                std::vector<float> r(refq.begin()+(size_t)t*nh*hd, refq.begin()+(size_t)(t+1)*nh*hd);
+                printf("  qkrope token %d  cos %.9f\n", t, cos_sim(g, r));
+                for (size_t i = 0; i < g.size(); ++i) mxq = fmax(mxq, fabs((double)g[i]-r[i]));
+            }
+            printf("batched qk-norm+rope N=%d vs sequential: max_abs %.3e  %s\n", N, mxq, mxq < 1e-5 ? "PASS" : "FAIL");
+            cudaFree(dq); cudaFree(dk); cudaFree(dK); cudaFree(dqn); cudaFree(dkn); cudaFree(dcos); cudaFree(dsin);
+        }
     }
 
     win32_gguf_close(&map);

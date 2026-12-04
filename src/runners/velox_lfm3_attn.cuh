@@ -85,6 +85,61 @@ __global__ void __launch_bounds__(128) velox_lfm3_qk_norm_rope_kernel(
     }
 }
 
+// Batched QK-norm+RoPE: N tokens, one block per (head, token).
+// q: [N][n_head][head_dim], k: [N][n_kv][head_dim] (in/out).
+// cos/sin tables: [N][head_dim/2] per token (precomputed by caller).
+__global__ void __launch_bounds__(128) velox_lfm3_qk_norm_rope_batch_kernel(
+    float* __restrict__ q,
+    float* __restrict__ k,
+    const float* __restrict__ q_norm,
+    const float* __restrict__ k_norm,
+    const float* __restrict__ cos_tab,
+    const float* __restrict__ sin_tab,
+    int n_head,
+    int n_kv,
+    int head_dim,
+    int n_tokens,
+    float eps)
+{
+    const int h = blockIdx.x;
+    const int t_tok = blockIdx.y;
+    const int t = threadIdx.x;
+    if (t >= head_dim) return;
+    const bool is_q = (h < n_head);
+    const int row = is_q ? h : (h - n_head);
+    float* __restrict__ x = is_q ? q : k;
+    const float* __restrict__ w = is_q ? q_norm : k_norm;
+    const int rows = is_q ? n_head : n_kv;
+    float* __restrict__ xv = x + ((size_t)t_tok * rows + row) * head_dim;
+    const float* ct = cos_tab + (size_t)t_tok * (head_dim / 2);
+    const float* st = sin_tab + (size_t)t_tok * (head_dim / 2);
+
+    __shared__ float s_sum[4];
+    __shared__ float s_rms;
+
+    float v = xv[t];
+    float sq = v * v;
+    for (int off = 16; off > 0; off >>= 1) sq += __shfl_down_sync(0xffffffffu, sq, off);
+    const int lane = t & 31, warp = t >> 5;
+    if (lane == 0) s_sum[warp] = sq;
+    __syncthreads();
+    if (t == 0) s_rms = sqrtf((s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3]) / (float)head_dim + eps);
+    __syncthreads();
+
+    xv[t] = (v / s_rms) * w[t];
+    __syncthreads();
+
+    const int half = head_dim / 2;
+    if (t < half) {
+        const float c = ct[t];
+        const float s = st[t];
+        const float x0 = xv[t];
+        const float x1 = xv[t + half];
+        xv[t]        = x0 * c - x1 * s;
+        xv[t + half] = x0 * s + x1 * c;
+    }
+}
+
 // Decode attention, one block per query head.
 // K/V cache layout: [(n_kv * max_seq + pos) * head_dim + dim], stored as F16
 // to match llama.cpp's default KV cache type (GGML_TYPE_F16).
