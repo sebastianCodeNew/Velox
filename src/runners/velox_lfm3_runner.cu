@@ -63,11 +63,6 @@ static float *g_ffn_gate, *g_ffn_up, *g_ffn_h;
 static double g_weight_bytes = 0.0;  // bytes of quantized weights streamed per decode step
 static int8_t* g_xq;   // Q8_1 quants for the current GEMV input (max N_FF)
 static __half* g_xd;   // Q8_1 fp16 scales, one per 32 values
-// Batched prefill scratch (N<=8 tokens).
-static float *g_b_cur, *g_b_norm, *g_b_op, *g_b_ffn, *g_b_y, *g_b_gate, *g_b_h;
-static int8_t *g_b_xq, *g_b_xq_ffn;
-static __half *g_b_xd, *g_b_xd_ffn;
-static int* g_b_rows;
 
 static void die(const char* m) { fprintf(stderr, "%s\n", m); exit(2); }
 
@@ -231,7 +226,6 @@ int main(int argc, char** argv) {
     std::vector<int> tokens;
     int steps = 0;
     bool no_head = false;
-    bool prefill_batch = false;
     const char* dump = nullptr;
     const char* dump_layers = nullptr;
     const char* dump_debug = nullptr;
@@ -242,7 +236,6 @@ int main(int argc, char** argv) {
         } else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump-logits") && i + 1 < argc) dump = argv[++i];
         else if (!strcmp(argv[i], "--no-head")) no_head = true;
-        else if (!strcmp(argv[i], "--prefill-batch")) prefill_batch = true;
         else if (!strcmp(argv[i], "--dump-layers") && i + 1 < argc) dump_layers = argv[++i];
         else if (!strcmp(argv[i], "--dump-debug") && i + 1 < argc) dump_debug = argv[++i];
         else if (!strcmp(argv[i], "--model") && i + 1 < argc) model = argv[++i];
@@ -282,19 +275,6 @@ int main(int argc, char** argv) {
     cudaMalloc(&g_ffn_h, N_FF * sizeof(float));
     cudaMalloc(&g_xq, N_FF * sizeof(int8_t));
     cudaMalloc(&g_xd, (N_FF / VELOX_LFM3_Q8_1_BLOCK) * sizeof(__half));
-    // Batched prefill scratch.
-    cudaMalloc(&g_b_cur, 8 * N_EMBD * sizeof(float));
-    cudaMalloc(&g_b_norm, 8 * N_EMBD * sizeof(float));
-    cudaMalloc(&g_b_op, 8 * N_EMBD * sizeof(float));
-    cudaMalloc(&g_b_ffn, 8 * N_EMBD * sizeof(float));
-    cudaMalloc(&g_b_y, 8 * N_EMBD * sizeof(float));
-    cudaMalloc(&g_b_gate, 8 * N_HEAD * sizeof(float));
-    cudaMalloc(&g_b_h, 8 * N_FF * sizeof(float));
-    cudaMalloc(&g_b_xq, 8 * N_EMBD * sizeof(int8_t));
-    cudaMalloc(&g_b_xd, 8 * (N_EMBD / 32) * sizeof(__half));
-    cudaMalloc(&g_b_xq_ffn, 8 * N_FF * sizeof(int8_t));
-    cudaMalloc(&g_b_xd_ffn, 8 * (N_FF / 32) * sizeof(__half));
-    cudaMalloc(&g_b_rows, 8 * sizeof(int));
 
     // cos/sin tables [2][MAX_SEQ][64].
     float *cos_full, *sin_full, *cos_swa, *sin_swa;
@@ -450,22 +430,11 @@ int main(int argc, char** argv) {
                 g_weight_bytes * prefill_tok_s / 1e9);
     }
 
-    // Batched prefill path (N<=8): batched embed + batched FFN GEMM.
-    // Attention still runs tokenwise (N-token attention is a future step), so
-    // this is a partial batched path that exercises the batched kernels.
-    if (prefill_batch && tokens.size() <= 8 && tokens.size() > 1) {
-        const int N = (int)tokens.size();
-        std::vector<int> hrows(N);
-        for (int t = 0; t < N; ++t) hrows[t] = tokens[t];
-        cudaMemcpy(g_b_rows, hrows.data(), N * sizeof(int), cudaMemcpyHostToDevice);
-        cudaDeviceSynchronize();
-        const auto bt0 = std::chrono::high_resolution_clock::now();
-        embed_q6k_batch_kernel<<<N, 256>>>(g_dev[emb_idx].words, g_b_rows, g_b_cur, N);
-        cudaDeviceSynchronize();
-        const auto bt1 = std::chrono::high_resolution_clock::now();
-        fprintf(stderr, "[prefill-batch] embed N=%d in %.3f ms\n", N,
-                std::chrono::duration<double, std::milli>(bt1 - bt0).count() * 1000.0);
-    }
+    // Batched prefill path is not yet wired: all batched components (embed,
+    // Q4_K/Q6_K GEMM, attention, quantize) are proven bit-exact in
+    // scripts/q8_check.cu, but a full N-token prefill_step needs N-token
+    // QK-norm+RoPE, N-token KV store, N-token gate, and N-token SwiGLU
+    // kernels. Tracked as the next capability step.
 
     if (dump) {
         std::vector<float> h(VOCAB);
