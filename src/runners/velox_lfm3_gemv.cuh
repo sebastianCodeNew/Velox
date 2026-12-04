@@ -222,7 +222,6 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemm_q4k_kernel(
         const float sc   = (float)pr[4 + h];
         const float mn   = (float)pr[12 + h];
 
-        #pragma unroll
         for (int t = 0; t < 8; ++t) {
             if (t >= n_tokens) break;
             const int u0 = *reinterpret_cast<const int*>(xq + (size_t)t * cols + b * 256 + k0);
