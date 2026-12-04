@@ -29,6 +29,7 @@
 #include "velox_lfm3_attn.cuh"
 #include "velox_lfm3_swiglu.cuh"
 
+#include <chrono>
 #include <cstdio>
 #include <cstdlib>
 #include <cstring>
@@ -59,6 +60,7 @@ static float *g_convstate;
 static float *g_prev, *g_cur, *g_norm, *g_op, *g_ffn, *g_bcx, *g_y;
 static float *g_q, *g_k, *g_v, *g_attn, *g_gate, *g_logits;
 static float *g_ffn_gate, *g_ffn_up, *g_ffn_h;
+static double g_weight_bytes = 0.0;  // bytes of quantized weights streamed per decode step
 static int8_t* g_xq;   // Q8_1 quants for the current GEMV input (max N_FF)
 static __half* g_xd;   // Q8_1 fp16 scales, one per 32 values
 
@@ -75,6 +77,7 @@ static void upload_all(const Win32GgufMap* map, const VeloxLfm3Layout* L) {
         if (lt->family == VELOX_LFM3_FAMILY_Q4K_WORDS) {
             const size_t blocks = (size_t)rows * (cols / 256);
             d.words_bytes = blocks * 128; d.params_bytes = blocks * 20;
+            g_weight_bytes += (double)(d.words_bytes + d.params_bytes);
             cudaMalloc(&d.words, d.words_bytes);
             cudaMalloc(&d.params, d.params_bytes);
             std::vector<uint8_t> hw(d.words_bytes), hp(d.params_bytes);
@@ -84,10 +87,12 @@ static void upload_all(const Win32GgufMap* map, const VeloxLfm3Layout* L) {
             cudaMemcpy(d.params, hp.data(), d.params_bytes, cudaMemcpyHostToDevice);
         } else if (lt->family == VELOX_LFM3_FAMILY_Q6K) {
             d.words_bytes = (size_t)rows * (cols / 256) * 210;
+            g_weight_bytes += (double)d.words_bytes;
             cudaMalloc(&d.words, d.words_bytes);
             cudaMemcpy(d.words, src, d.words_bytes, cudaMemcpyHostToDevice);
         } else {
             d.f32_bytes = (size_t)rows * cols * sizeof(float);
+            g_weight_bytes += (double)d.f32_bytes;
             cudaMalloc(&d.f32, d.f32_bytes);
             cudaMemcpy(d.f32, src, d.f32_bytes, cudaMemcpyHostToDevice);
         }
@@ -401,6 +406,11 @@ int main(int argc, char** argv) {
         printf("dumped %d logits (last pos %d)\n", VOCAB, pos - 1);
     }
 
+    // Decode benchmark: time `steps` single-token decode steps on THIS GPU.
+    // Reports tok/s and effective DRAM bandwidth against the RTX 3050's
+    // ~190 GB/s roofline, so every optimization is measured, not guessed.
+    cudaDeviceSynchronize();
+    const auto t0 = std::chrono::high_resolution_clock::now();
     for (int s = 0; s < steps; ++s) {
         std::vector<float> h(VOCAB);
         cudaMemcpy(h.data(), g_logits, VOCAB * sizeof(float), cudaMemcpyDeviceToHost);
@@ -409,6 +419,14 @@ int main(int argc, char** argv) {
         printf("%d ", best);
         decode_step(best, pos); ++pos;
         cudaDeviceSynchronize();
+    }
+    const auto t1 = std::chrono::high_resolution_clock::now();
+    const double sec = std::chrono::duration<double>(t1 - t0).count();
+    if (steps > 0) {
+        const double tok_s = steps / sec;
+        const double gbs = g_weight_bytes * tok_s / 1e9;
+        printf("\n[bench] %d steps in %.3f s = %.2f tok/s, %.1f GB/s (%.1f%% of 190 GB/s roofline)\n",
+               steps, sec, tok_s, gbs, 100.0 * gbs / 190.0);
     }
     printf("\n");
     win32_gguf_close(&map);
