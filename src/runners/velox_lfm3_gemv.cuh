@@ -173,6 +173,80 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q4k_kernel(
     if (lane == 0) y[j] = acc;
 }
 
+// Batched Q4_K GEMM: N tokens share one weight load. Each warp handles one
+// output row; each lane owns 8 weights of a 256-block and accumulates N dot
+// products (one per token) in registers, amortizing the 128-byte weight read
+// across N tokens. xq/xd hold [N][cols] Q8_1 activations; y holds [N][rows].
+// N must be <= 8.
+__global__ void __launch_bounds__(128) velox_lfm3_gemm_q4k_kernel(
+    const uint8_t* __restrict__ words,
+    const uint8_t* __restrict__ params,
+    const int8_t* __restrict__ xq,
+    const __half* __restrict__ xd,
+    float* __restrict__ y,
+    int rows,
+    int cols,
+    int n_tokens)
+{
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int j = blockIdx.x * 4 + warp;
+    if (j >= rows) return;
+
+    const int h    = lane >> 2;
+    const int sub  = lane & 3;
+    const int g    = h >> 1;
+    const bool hi  = (h & 1) != 0;
+    const int k0   = h * 32 + sub * 8;
+
+    const int blocks = cols / VELOX_LFM3_QBLOCK_WEIGHTS;
+    const uint8_t* wrow = words + (size_t)j * blocks * VELOX_LFM3_Q4K_WORDS_BYTES;
+    const uint8_t* prow = params + (size_t)j * blocks * VELOX_LFM3_Q4K_PARAMS_BYTES;
+    const int d8_stride = cols / 32;
+
+    float acc[8];
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) acc[t] = 0.0f;
+
+    for (int b = 0; b < blocks; ++b) {
+        const uint8_t* p = wrow + b * VELOX_LFM3_Q4K_WORDS_BYTES + g * 32 + sub * 8;
+        uint32_t w0 = *reinterpret_cast<const uint32_t*>(p);
+        uint32_t w1 = *reinterpret_cast<const uint32_t*>(p + 4);
+        if (hi) { w0 >>= 4; w1 >>= 4; }
+        const int q0 = (int)(w0 & 0x0F0F0F0Fu);
+        const int q1 = (int)(w1 & 0x0F0F0F0Fu);
+
+        const uint8_t* pr = prow + b * 20;
+        const float d    = __half2float(*reinterpret_cast<const __half*>(pr));
+        const float dmin = __half2float(*reinterpret_cast<const __half*>(pr + 2));
+        const float sc   = (float)pr[4 + h];
+        const float mn   = (float)pr[12 + h];
+
+        #pragma unroll
+        for (int t = 0; t < 8; ++t) {
+            if (t >= n_tokens) break;
+            const int u0 = *reinterpret_cast<const int*>(xq + (size_t)t * cols + b * 256 + k0);
+            const int u1 = *reinterpret_cast<const int*>(xq + (size_t)t * cols + b * 256 + k0 + 4);
+            int dot = __dp4a(q0, u0, 0);
+            dot = __dp4a(q1, u1, dot);
+            int sx = __dp4a(0x01010101, u0, 0);
+            sx = __dp4a(0x01010101, u1, sx);
+            const float dh = __half2float(xd[(size_t)t * d8_stride + b * 8 + h]);
+            acc[t] += d * (dh * ((float)dot * sc)) - dmin * (dh * ((float)sx * mn));
+        }
+    }
+
+    #pragma unroll
+    for (int off = 16; off > 0; off >>= 1)
+        #pragma unroll
+        for (int t = 0; t < 8; ++t)
+            acc[t] += __shfl_down_sync(0xffffffffu, acc[t], off);
+    if (lane == 0)
+        #pragma unroll
+        for (int t = 0; t < 8; ++t)
+            if (t < n_tokens) y[(size_t)t * rows + j] = acc[t];
+}
+
 #endif // __CUDACC__
 
 #endif // VELOX_LFM3_GEMV_CUH

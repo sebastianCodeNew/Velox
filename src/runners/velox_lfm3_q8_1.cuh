@@ -60,4 +60,35 @@ __global__ void velox_lfm3_quantize_q8_1_kernel(
     if (lane == 0) ds[blk] = __float2half_rn(d);
 }
 
+// Batched Q8_1 quantization: N rows of n floats each.
+// x: [N][n] floats; qs: [N][n] int8; ds: [N][n/32] fp16.
+__global__ void velox_lfm3_quantize_q8_1_batch_kernel(
+    const float* __restrict__ x,
+    int8_t* __restrict__ qs,
+    __half* __restrict__ ds,
+    int n,
+    int n_tokens)
+{
+    const int lane = threadIdx.x & 31;
+    const int blk  = (blockIdx.x * blockDim.x + threadIdx.x) >> 5;
+    const int base = blk * VELOX_LFM3_Q8_1_BLOCK;
+    if (base >= n) return;
+    const int d8_stride = n / 32;
+
+    #pragma unroll
+    for (int t = 0; t < 8; ++t) {
+        if (t >= n_tokens) break;
+        const float xi = x[(size_t)t * n + base + lane];
+        float amax = fabsf(xi);
+        #pragma unroll
+        for (int off = 16; off > 0; off >>= 1)
+            amax = fmaxf(amax, __shfl_xor_sync(0xffffffffu, amax, off));
+        const float d = __fdiv_rn(amax, 127.0f);
+        const int8_t q = (amax == 0.0f) ? (int8_t)0
+                                        : (int8_t)roundf(__fdiv_rn(xi, d));
+        qs[(size_t)t * n + base + lane] = q;
+        if (lane == 0) ds[(size_t)t * d8_stride + blk] = __float2half_rn(d);
+    }
+}
+
 #endif // VELOX_LFM3_Q8_1_CUH
