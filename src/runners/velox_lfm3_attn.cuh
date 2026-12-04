@@ -138,7 +138,10 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
     }
     __syncthreads();
 
-    // Phase 2: softmax. Each thread handles idx = t, t+128, ...
+    // Phase 2: softmax, in llama.cpp's reduction order.
+    // llama uses nthreads_KQ = 32 (F16 K) and reduces the sum inside each
+    // 32-lane group, then across threadIdx.y, then across threadIdx.x. With
+    // 128 threads = 4 warps that is: per-warp sum, then a 4-way combine.
     float mx = -INFINITY;
     for (int idx = t; idx < n; idx += 128) mx = fmaxf(mx, s_scores[idx]);
     for (int off = 16; off > 0; off >>= 1) mx = fmaxf(mx, __shfl_down_sync(0xffffffffu, mx, off));
@@ -162,8 +165,9 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
     if (t == 0) s_sum[0] = s_sum[0] + s_sum[1] + s_sum[2] + s_sum[3];
     __syncthreads();
     const float inv = 1.0f / s_sum[0];
+    // llama divides by KQ_sum (not multiply by reciprocal).
     for (int idx = t; idx < n; idx += 128)
-        s_scores[idx] = s_scores[idx] * inv;
+        s_scores[idx] = s_scores[idx] / s_sum[0];
     __syncthreads();
 
     // Phase 3: weighted sum of V (F16 cache, widened to F32).
