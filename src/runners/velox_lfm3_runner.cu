@@ -63,6 +63,12 @@ static float *g_ffn_gate, *g_ffn_up, *g_ffn_h;
 static double g_weight_bytes = 0.0;  // bytes of quantized weights streamed per decode step
 static int8_t* g_xq;   // Q8_1 quants for the current GEMV input (max N_FF)
 static __half* g_xd;   // Q8_1 fp16 scales, one per 32 values
+// Dedicated batched-prefill scratch (N<=8); decode path untouched.
+static float *g_p_cur, *g_p_norm, *g_p_prev, *g_p_op, *g_p_y, *g_p_attn, *g_p_gate;
+static float *g_p_ffn, *g_p_ffn_gate, *g_p_ffn_up, *g_p_ffn_h;
+static int8_t *g_p_xq;
+static __half *g_p_xd;
+static int* g_p_rows;
 
 static void die(const char* m) { fprintf(stderr, "%s\n", m); exit(2); }
 
@@ -283,6 +289,21 @@ int main(int argc, char** argv) {
     cudaMalloc(&sin_full, (size_t)MAX_SEQ * 64 * sizeof(float));
     cudaMalloc(&cos_swa, (size_t)MAX_SEQ * 64 * sizeof(float));
     cudaMalloc(&sin_swa, (size_t)MAX_SEQ * 64 * sizeof(float));
+    // Dedicated batched-prefill scratch.
+    cudaMalloc(&g_p_cur, 8 * N_EMBD * sizeof(float));
+    cudaMalloc(&g_p_norm, 8 * N_EMBD * sizeof(float));
+    cudaMalloc(&g_p_prev, 8 * N_EMBD * sizeof(float));
+    cudaMalloc(&g_p_op, 8 * N_EMBD * sizeof(float));
+    cudaMalloc(&g_p_y, 8 * N_EMBD * sizeof(float));
+    cudaMalloc(&g_p_attn, 8 * N_HEAD * HEAD_DIM * sizeof(float));
+    cudaMalloc(&g_p_gate, 8 * N_HEAD * sizeof(float));
+    cudaMalloc(&g_p_ffn, 8 * N_EMBD * sizeof(float));
+    cudaMalloc(&g_p_ffn_gate, 8 * N_FF * sizeof(float));
+    cudaMalloc(&g_p_ffn_up, 8 * N_FF * sizeof(float));
+    cudaMalloc(&g_p_ffn_h, 8 * N_FF * sizeof(float));
+    cudaMalloc(&g_p_xq, 8 * N_FF * sizeof(int8_t));
+    cudaMalloc(&g_p_xd, 8 * (N_FF / 32) * sizeof(__half));
+    cudaMalloc(&g_p_rows, 8 * sizeof(int));
     {
         const VeloxLfm3Tensor* rt = velox_lfm3_global_tensor(&L, VELOX_LFM3_ROLE_ROPE_FREQS);
         const int rt_idx = (int)(rt - L.tensors);
@@ -417,6 +438,119 @@ int main(int argc, char** argv) {
         if (!no_head) velox_lfm3_gemv_q6k_kernel<<<(VOCAB + 3) / 4, 128>>>(g_dev[out_idx].words, g_xq, g_xd, g_logits, VOCAB, N_EMBD);
     };
 
+    bool prefill_batch = false;
+    for (int i = 1; i < argc; ++i) if (!strcmp(argv[i], "--prefill-batch")) prefill_batch = true;
+
+    auto prefill_step = [&](const std::vector<int>& toks, int pos0) {
+        const int N = (int)toks.size();
+        std::vector<int> hrows(N);
+        for (int t = 0; t < N; ++t) hrows[t] = toks[t];
+        cudaMemcpy(g_p_rows, hrows.data(), N * sizeof(int), cudaMemcpyHostToDevice);
+        embed_q6k_batch_kernel<<<N, 256>>>(g_dev[emb_idx].words, g_p_rows, g_p_cur, N);
+
+        for (int il = 0; il < N_LAYER; ++il) {
+            const bool is_conv = L.layers[il].kind == VELOX_LFM3_LAYER_CONV;
+            const bool is_swa  = L.layers[il].kind == VELOX_LFM3_LAYER_SLIDING;
+            cudaMemcpy(g_p_prev, g_p_cur, (size_t)N*N_EMBD*sizeof(float), cudaMemcpyDeviceToDevice);
+            if (is_conv) {
+                for (int t = 0; t < N; ++t) {
+                    rms_norm_kernel<<<1, 1024>>>(g_p_cur + (size_t)t*N_EMBD,
+                        tf(&L, il, VELOX_LFM3_ROLE_ATTN_NORM), g_p_norm, N_EMBD, eps);
+                    velox_lfm3_quantize_q8_1_kernel<<<(N_EMBD/32+7)/8, 256>>>(
+                        g_p_norm, g_p_xq, g_p_xd, N_EMBD);
+                    velox_lfm3_gemv_q4k_kernel<<<(3*N_EMBD+3)/4, 128>>>(
+                        tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN),
+                        g_p_xq, g_p_xd, g_bcx, 3*N_EMBD, N_EMBD);
+                    float* cst = g_convstate + (size_t)il*(D_CONV-1)*N_EMBD;
+                    velox_lfm3_shortconv_kernel<<<(N_EMBD+255)/256, 256>>>(
+                        g_bcx, cst, tf(&L, il, VELOX_LFM3_ROLE_SHORTCONV_KERNEL), g_p_op, N_EMBD, D_CONV);
+                    velox_lfm3_quantize_q8_1_kernel<<<(N_EMBD/32+7)/8, 256>>>(
+                        g_p_op, g_p_xq, g_p_xd, N_EMBD);
+                    velox_lfm3_gemv_q4k_kernel<<<(N_EMBD+3)/4, 128>>>(
+                        tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT),
+                        g_p_xq, g_p_xd, g_p_y + (size_t)t*N_EMBD, N_EMBD, N_EMBD);
+                }
+                cudaMemcpy(g_p_op, g_p_y, (size_t)N*N_EMBD*sizeof(float), cudaMemcpyDeviceToDevice);
+            } else {
+                for (int t = 0; t < N; ++t)
+                    rms_norm_kernel<<<1, 1024>>>(g_p_cur + (size_t)t*N_EMBD,
+                        tf(&L, il, VELOX_LFM3_ROLE_ATTN_NORM), g_p_norm + (size_t)t*N_EMBD, N_EMBD, eps);
+                velox_lfm3_quantize_q8_1_batch_kernel<<<(N_EMBD/32+7)/8, 256>>>(
+                    g_p_norm, g_p_xq, g_p_xd, N_EMBD, N);
+                velox_lfm3_gemm_q4k_kernel<<<(N*N_HEAD*HEAD_DIM+3)/4, 128>>>(
+                    tw(&L, il, VELOX_LFM3_ROLE_ATTN_Q), tp(&L, il, VELOX_LFM3_ROLE_ATTN_Q),
+                    g_p_xq, g_p_xd, g_q, N_HEAD*HEAD_DIM, N_EMBD, N);
+                velox_lfm3_gemm_q4k_kernel<<<(N*N_KV*HEAD_DIM+3)/4, 128>>>(
+                    tw(&L, il, VELOX_LFM3_ROLE_ATTN_K), tp(&L, il, VELOX_LFM3_ROLE_ATTN_K),
+                    g_p_xq, g_p_xd, g_k, N_KV*HEAD_DIM, N_EMBD, N);
+                const int v_idx = tindex(&L, il, VELOX_LFM3_ROLE_ATTN_V);
+                if (g_dev[v_idx].params)
+                    velox_lfm3_gemm_q4k_kernel<<<(N*N_KV*HEAD_DIM+3)/4, 128>>>(
+                        g_dev[v_idx].words, g_dev[v_idx].params, g_p_xq, g_p_xd, g_v, N_KV*HEAD_DIM, N_EMBD, N);
+                else
+                    velox_lfm3_gemm_q6k_kernel<<<(N*N_KV*HEAD_DIM+3)/4, 128>>>(
+                        g_dev[v_idx].words, g_p_xq, g_p_xd, g_v, N_KV*HEAD_DIM, N_EMBD, N);
+                for (int t = 0; t < N; ++t) {
+                    const float* ct = (is_swa ? cos_swa : cos_full) + (size_t)(pos0+t)*64;
+                    const float* st = (is_swa ? sin_swa : sin_full) + (size_t)(pos0+t)*64;
+                    velox_lfm3_qk_norm_rope_kernel<<<N_HEAD+N_KV, 128>>>(
+                        g_q + (size_t)t*N_HEAD*HEAD_DIM, g_k + (size_t)t*N_KV*HEAD_DIM,
+                        tf(&L, il, VELOX_LFM3_ROLE_ATTN_Q_NORM), tf(&L, il, VELOX_LFM3_ROLE_ATTN_K_NORM),
+                        ct, st, N_HEAD, N_KV, HEAD_DIM, eps);
+                }
+                __half* kc = g_kvcache + ((size_t)il*2+0)*N_KV*MAX_SEQ*HEAD_DIM;
+                __half* vc = g_kvcache + ((size_t)il*2+1)*N_KV*MAX_SEQ*HEAD_DIM;
+                velox_lfm3_f32_to_f16_batch_kernel<<<dim3(N, N_KV), 128>>>(
+                    g_k, kc, N_KV, MAX_SEQ, pos0, HEAD_DIM, N);
+                velox_lfm3_f32_to_f16_batch_kernel<<<dim3(N, N_KV), 128>>>(
+                    g_v, vc, N_KV, MAX_SEQ, pos0, HEAD_DIM, N);
+                velox_lfm3_attn_batch_kernel<<<dim3(N_HEAD, N), 128, (N+1)*sizeof(float)>>>(
+                    g_q, kc, vc, g_p_attn, N_HEAD, N_KV, HEAD_DIM, MAX_SEQ, pos0, N, scale);
+                velox_lfm3_gemm_q4k_kernel<<<(N*N_HEAD+3)/4, 128>>>(
+                    tw(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), tp(&L, il, VELOX_LFM3_ROLE_ATTN_GATE),
+                    g_p_xq, g_p_xd, g_p_gate, N_HEAD, N_EMBD, N);
+                velox_lfm3_attn_gate_batch_kernel<<<dim3(N_HEAD, N), 128>>>(
+                    g_p_attn, g_p_gate, N_HEAD, HEAD_DIM, N);
+                velox_lfm3_quantize_q8_1_batch_kernel<<<(N_EMBD/32+7)/8, 256>>>(
+                    g_p_attn, g_p_xq, g_p_xd, N_EMBD, N);
+                // o_proj: rows = N*N_EMBD (all N tokens).
+                velox_lfm3_gemm_q4k_kernel<<<(N*N_EMBD+3)/4, 128>>>(
+                    tw(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), tp(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT),
+                    g_p_xq, g_p_xd, g_p_op, N_EMBD, N_EMBD, N);
+            }
+            add_kernel<<<N*N_EMBD/256, 256>>>(g_p_prev, g_p_op, g_p_cur, N*N_EMBD);
+            for (int t = 0; t < N; ++t)
+                rms_norm_kernel<<<1, 1024>>>(g_p_cur + (size_t)t*N_EMBD,
+                    tf(&L, il, VELOX_LFM3_ROLE_FFN_NORM), g_p_norm + (size_t)t*N_EMBD, N_EMBD, eps);
+            velox_lfm3_quantize_q8_1_batch_kernel<<<(N_EMBD/32+7)/8, 256>>>(
+                g_p_norm, g_p_xq, g_p_xd, N_EMBD, N);
+            velox_lfm3_gemm_q4k_kernel<<<(N_FF+3)/4, 128>>>(
+                tw(&L, il, VELOX_LFM3_ROLE_FFN_GATE), tp(&L, il, VELOX_LFM3_ROLE_FFN_GATE),
+                g_p_xq, g_p_xd, g_p_ffn_gate, N_FF, N_EMBD, N);
+            velox_lfm3_gemm_q4k_kernel<<<(N_FF+3)/4, 128>>>(
+                tw(&L, il, VELOX_LFM3_ROLE_FFN_UP), tp(&L, il, VELOX_LFM3_ROLE_FFN_UP),
+                g_p_xq, g_p_xd, g_p_ffn_up, N_FF, N_EMBD, N);
+            velox_lfm3_swiglu_kernel<<<N*N_FF/256, 256>>>(g_p_ffn_gate, g_p_ffn_up, g_p_ffn_h, N*N_FF);
+            velox_lfm3_quantize_q8_1_batch_kernel<<<(N_FF/32+7)/8, 256>>>(
+                g_p_ffn_h, g_p_xq, g_p_xd, N_FF, N);
+            const int d_idx = tindex(&L, il, VELOX_LFM3_ROLE_FFN_DOWN);
+            // ffn_down: rows = N*N_EMBD (all N tokens).
+            if (g_dev[d_idx].params)
+                velox_lfm3_gemm_q4k_kernel<<<(N*N_EMBD+3)/4, 128>>>(
+                    g_dev[d_idx].words, g_dev[d_idx].params, g_p_xq, g_p_xd, g_p_ffn, N_EMBD, N_FF, N);
+            else
+                velox_lfm3_gemm_q6k_kernel<<<(N*N_EMBD+3)/4, 128>>>(
+                    g_dev[d_idx].words, g_p_xq, g_p_xd, g_p_ffn, N_EMBD, N_FF, N);
+            add_kernel<<<N*N_EMBD/256, 256>>>(g_p_cur, g_p_ffn, g_p_cur, N*N_EMBD);
+        }
+        rms_norm_kernel<<<1, 1024>>>(g_p_cur + (size_t)(N-1)*N_EMBD,
+            gf(&L, VELOX_LFM3_ROLE_OUTPUT_NORM), g_p_norm, N_EMBD, eps);
+        velox_lfm3_quantize_q8_1_kernel<<<(N_EMBD/32+7)/8, 256>>>(
+            g_p_norm, g_p_xq, g_p_xd, N_EMBD);
+        if (!no_head) velox_lfm3_gemv_q6k_kernel<<<(VOCAB+3)/4, 128>>>(
+            g_dev[out_idx].words, g_p_xq, g_p_xd, g_logits, VOCAB, N_EMBD);
+    };
+
     int pos = 0;
     cudaDeviceSynchronize();
     const auto pt0 = std::chrono::high_resolution_clock::now();
@@ -431,11 +565,19 @@ int main(int argc, char** argv) {
                 g_weight_bytes * prefill_tok_s / 1e9);
     }
 
-    // Batched prefill path is not yet wired: all batched components (embed,
-    // Q4_K/Q6_K GEMM, attention, quantize) are proven bit-exact in
-    // scripts/q8_check.cu, but a full N-token prefill_step needs N-token
-    // QK-norm+RoPE, N-token KV store, N-token gate, and N-token SwiGLU
-    // kernels. Tracked as the next capability step.
+    // Batched prefill (N<=8): re-run the prompt through prefill_step and
+    // report the speedup vs the tokenwise prefill above.
+    if (prefill_batch && tokens.size() > 1 && tokens.size() <= 8) {
+        cudaDeviceSynchronize();
+        const auto bt0 = std::chrono::high_resolution_clock::now();
+        prefill_step(tokens, 0);
+        cudaDeviceSynchronize();
+        const auto bt1 = std::chrono::high_resolution_clock::now();
+        const double bs = std::chrono::duration<double>(bt1 - bt0).count();
+        fprintf(stderr, "[prefill-batch] %zu tokens in %.3f s = %.2f tok/s (%.1f GB/s)\n",
+                tokens.size(), bs, tokens.size() / bs,
+                g_weight_bytes * (tokens.size() / bs) / 1e9);
+    }
 
     if (dump) {
         std::vector<float> h(VOCAB);
