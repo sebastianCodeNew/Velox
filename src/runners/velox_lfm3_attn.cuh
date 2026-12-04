@@ -249,6 +249,25 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_gate_kernel(
     attn[(size_t)h * head_dim + t] *= s;
 }
 
+// Batched gate: attn [N][n_head][head_dim], gate [N][n_head].
+// One block per (token, head).
+__global__ void __launch_bounds__(128) velox_lfm3_attn_gate_batch_kernel(
+    float* __restrict__ attn,
+    const float* __restrict__ gate,
+    int n_head,
+    int head_dim,
+    int n_tokens)
+{
+    const int h = blockIdx.x;
+    const int t_tok = blockIdx.y;
+    const int t = threadIdx.x;
+    if (t >= head_dim) return;
+    const int row = t_tok * n_head + h;
+    const float g = gate[row];
+    const float s = 1.0f / (1.0f + __expf(-g));
+    attn[(size_t)row * head_dim + t] *= s;
+}
+
 // Scatter one F32 K/V row into the F16 KV cache at `pos`.
 // The cache is laid out [n_kv * max_seq + slot] so each head writes a
 // strided row; one block per head, 128 threads = head_dim.

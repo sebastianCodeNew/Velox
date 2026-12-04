@@ -279,6 +279,38 @@ int main(int argc, char** argv) {
                 }
                 printf("batched kv store N=%d vs sequential: max_abs %.3e  %s\n", N, mxk, mxk < 1e-5 ? "PASS" : "FAIL");
                 cudaFree(dsrc); cudaFree(dK);
+
+                // --- Batched gate vs sequential ---------------------------
+                {
+                    const int nh = 16, hd = 128;
+                    std::vector<float> hattn((size_t)N * nh * hd), hgate((size_t)N * nh);
+                    for (size_t i = 0; i < hattn.size(); ++i) hattn[i] = 0.1f * sinf(0.03f * (float)i);
+                    for (size_t i = 0; i < hgate.size(); ++i) hgate[i] = 0.1f * cosf(0.02f * (float)i);
+                    float *dattn = nullptr, *dgate = nullptr;
+                    cudaMalloc(&dattn, hattn.size() * sizeof(float));
+                    cudaMalloc(&dgate, hgate.size() * sizeof(float));
+                    cudaMemcpy(dattn, hattn.data(), hattn.size()*sizeof(float), cudaMemcpyHostToDevice);
+                    cudaMemcpy(dgate, hgate.data(), hgate.size()*sizeof(float), cudaMemcpyHostToDevice);
+
+                    velox_lfm3_attn_gate_batch_kernel<<<dim3(nh, N), 128>>>(
+                        dattn, dgate, nh, hd, N);
+                    cudaDeviceSynchronize();
+                    std::vector<float> gotb(hattn.size());
+                    cudaMemcpy(gotb.data(), dattn, gotb.size()*sizeof(float), cudaMemcpyDeviceToHost);
+
+                    cudaMemcpy(dattn, hattn.data(), hattn.size()*sizeof(float), cudaMemcpyHostToDevice);
+                    for (int t = 0; t < N; ++t)
+                        velox_lfm3_attn_gate_kernel<<<nh, 128>>>(
+                            dattn + (size_t)t*nh*hd, dgate + (size_t)t*nh, nh, hd);
+                    cudaDeviceSynchronize();
+                    std::vector<float> refb(hattn.size());
+                    cudaMemcpy(refb.data(), dattn, refb.size()*sizeof(float), cudaMemcpyDeviceToHost);
+
+                    double mxg = 0;
+                    for (size_t i = 0; i < gotb.size(); ++i) mxg = fmax(mxg, fabs((double)gotb[i]-refb[i]));
+                    printf("batched gate N=%d vs sequential: max_abs %.3e  %s\n", N, mxg, mxg < 1e-5 ? "PASS" : "FAIL");
+                    cudaFree(dattn); cudaFree(dgate);
+                }
             }
         }
     }
