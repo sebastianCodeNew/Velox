@@ -46,5 +46,9 @@ foreach ($dll in @('llama','ggml-base','ggml')) {
 
 cl /nologo /EHsc /std:c++17 /I $inc scripts\llama_logits_dump.cpp llama.lib ggml-base.lib ggml.lib /Fe:scripts\llama_logits_dump.exe
 if ($LASTEXITCODE -ne 0) { Write-Error "cl failed"; exit $LASTEXITCODE }
+cl /nologo /EHsc /std:c++17 /I $inc scripts\llama_layer_dump.cpp llama.lib ggml-base.lib ggml.lib /Fe:scripts\llama_layer_dump.exe
+if ($LASTEXITCODE -ne 0) { Write-Error "cl (layer dump) failed"; exit $LASTEXITCODE }
+cl /nologo /EHsc /std:c++17 /I $inc scripts\llama_greedy.cpp llama.lib ggml-base.lib ggml.lib /Fe:scripts\llama_greedy.exe
+if ($LASTEXITCODE -ne 0) { Write-Error "cl (greedy) failed"; exit $LASTEXITCODE }
 Copy-Item "$dllDir\*.dll" scripts\ -Force
-Write-Host "[OK] built scripts\llama_logits_dump.exe"
+Write-Host "[OK] built scripts\llama_logits_dump.exe scripts\llama_layer_dump.exe scripts\llama_greedy.exe"

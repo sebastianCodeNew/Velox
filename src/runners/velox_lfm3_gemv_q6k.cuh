@@ -64,10 +64,28 @@ __global__ void velox_lfm3_dequant_q6k_kernel(
     out[idx] = dv * (float)sc[h] * (float)(q - 32);
 }
 
-// Decode GEMV: one warp per output row.
+// Decode GEMV: one warp per output row. Each lane owns 8 consecutive weights
+// of one 16-weight group (2 lanes per group, 16 groups), so a lane has one
+// int8 scale and two dp4a words per block.
+//
+// llama.cpp's vec_dot_q6_K_q8_1_impl_mmvq arithmetic, folded per 16-value
+// group:
+//   sumi = sum((q - 32) * q8)      (two dp4a: weights, then -32 * q8)
+//   acc += d * (d8 * (sumi * sc))
+// with d8 the fp16 activation scale of the 32-value Q8_1 block that contains
+// this 16-value group.
+//
+// Q6_K blocks are 210 bytes, so a block base is only 2-byte aligned; the
+// four-byte ql/qh words must be assembled from 16-bit loads.
+static __device__ __forceinline__ uint32_t velox_lfm3_ld_u32_2aligned(const uint8_t* p) {
+    const uint32_t lo = *reinterpret_cast<const uint16_t*>(p);
+    const uint32_t hi = *reinterpret_cast<const uint16_t*>(p + 2);
+    return lo | (hi << 16);
+}
 __global__ void __launch_bounds__(128) velox_lfm3_gemv_q6k_kernel(
     const uint8_t* __restrict__ blocks,
-    const float* __restrict__ x,
+    const int8_t* __restrict__ xq,
+    const __half* __restrict__ xd,
     float* __restrict__ y,
     int rows,
     int cols)
@@ -83,7 +101,11 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q6k_kernel(
     const int rem = h & 7;
     const int is = rem & 1;
     const int which = rem >> 1;
-    const int k0 = n * 128 + which * 32 + is * 16 + sub * 8;
+    const int l0 = is * 16 + sub * 8;
+    const int k0 = n * 128 + which * 32 + l0;
+
+    const int shift  = (which >> 1) ? 4 : 0;
+    const int qshift = which * 2;
 
     const int blocks_per_row = cols / VELOX_LFM3_QBLOCK_WEIGHTS;
     const uint8_t* bbase = blocks + (size_t)j * blocks_per_row * VELOX_LFM3_Q6K_BLOCK_BYTES;
@@ -91,24 +113,31 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q6k_kernel(
     float acc = 0.0f;
     for (int b = 0; b < blocks_per_row; ++b) {
         const uint8_t* blk = bbase + (size_t)b * VELOX_LFM3_Q6K_BLOCK_BYTES;
-        const uint8_t* ql = blk;
-        const uint8_t* qh = blk + 128;
-        const int8_t*  sc = (const int8_t*)(blk + 192);
+        const uint8_t* qlp = blk + n * 64 + l0 + ((which & 1) ? 32 : 0);
+        const uint8_t* qhp = blk + 128 + n * 32 + l0;
+        const uint32_t ql0 = velox_lfm3_ld_u32_2aligned(qlp);
+        const uint32_t ql1 = velox_lfm3_ld_u32_2aligned(qlp + 4);
+        const uint32_t qh0 = velox_lfm3_ld_u32_2aligned(qhp);
+        const uint32_t qh1 = velox_lfm3_ld_u32_2aligned(qhp + 4);
+
+        const int w0 = (int)((ql0 >> shift) & 0x0F0F0F0Fu)
+                     | (int)(((qh0 >> qshift) & 0x03030303u) << 4);
+        const int w1 = (int)((ql1 >> shift) & 0x0F0F0F0Fu)
+                     | (int)(((qh1 >> qshift) & 0x03030303u) << 4);
+
+        const int u0 = *reinterpret_cast<const int*>(xq + b * 256 + k0);
+        const int u1 = *reinterpret_cast<const int*>(xq + b * 256 + k0 + 4);
+
+        int sumi = __dp4a(w0, u0, 0);
+        sumi = __dp4a(w1, u1, sumi);
+        sumi = __dp4a((int)0xE0E0E0E0, u0, sumi);   // -32 per value
+        sumi = __dp4a((int)0xE0E0E0E0, u1, sumi);
+
         const float dv = __half2float(*reinterpret_cast<const __half*>(blk + 208));
-        const float s = dv * (float)sc[h];
+        const float dh = __half2float(xd[b * 8 + h / 2]);
+        const float sc = (float)(int8_t)blk[192 + h];
 
-        const int l0 = is * 16 + sub * 8;
-        const uint8_t* qlp = ql + n * 64 + l0 + ((which & 1) ? 32 : 0);
-        const uint8_t* qhp = qh + n * 32 + l0;
-        const int shift = (which >> 1) ? 4 : 0;
-        const int qshift = which * 2;
-
-        #pragma unroll
-        for (int d = 0; d < 8; ++d) {
-            const int q = (((qlp[d] >> shift) & 0x0F)
-                        | (((qhp[d] >> qshift) & 0x03) << 4)) - 32;
-            acc += s * (float)q * x[(size_t)b * 256 + k0 + d];
-        }
+        acc += dv * (dh * ((float)sumi * sc));
     }
 
     #pragma unroll

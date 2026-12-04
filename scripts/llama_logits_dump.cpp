@@ -49,7 +49,8 @@ int main(int argc, char** argv) {
     int rc = llama_decode(ctx, batch);
     if (rc != 0) { fprintf(stderr, "decode failed rc=%d\n", rc); return 2; }
 
-    float* logits = llama_get_logits(ctx);
+    float* logits = llama_get_logits_ith(ctx, -1);
+    if (!logits) { fprintf(stderr, "no last-token logits\n"); return 2; }
     int nv = llama_vocab_n_tokens(vocab);
     fprintf(stderr, "n_vocab %d\n", nv);
     FILE* f = fopen(out, "wb");
@@ -57,13 +58,23 @@ int main(int argc, char** argv) {
     fwrite(logits, sizeof(float), nv, f);
     fclose(f);
 
-    // Final hidden state (after output_norm, before the head).
-    float* embd = llama_get_embeddings(ctx);
-    if (embd) {
+    // Final hidden states (after output_norm, before the head), one per token.
+    int n_out = n;
+    {
         char path[512];
         snprintf(path, sizeof(path), "%s.embd", out);
         FILE* g = fopen(path, "wb");
-        if (g) { fwrite(embd, sizeof(float), 2048, g); fclose(g); fprintf(stderr, "wrote %s\n", path); }
+        if (g) {
+            int n_written = 0;
+            for (int i = 0; i < n_out; ++i) {
+                float* e = llama_get_embeddings_ith(ctx, i);
+                if (!e) { fprintf(stderr, "no embedding for output %d\n", i); break; }
+                fwrite(e, sizeof(float), 2048, g);
+                ++n_written;
+            }
+            fclose(g);
+            fprintf(stderr, "wrote %s (%d x 2048)\n", path, n_written);
+        }
     }
 
     for (int i = 0; i < n; ++i) free(batch.seq_id[i]);

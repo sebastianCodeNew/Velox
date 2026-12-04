@@ -11,8 +11,13 @@
 //   out = out_proj(y)
 //
 // ggml_ssm_conv tap order (ggml-cpu/ops.cpp ggml_compute_forward_ssm_conv_f32):
-// tap 0 is the oldest element of bx_full, tap d_conv-1 is the newest. The conv
-// kernel is channel-major: conv[t*n_embd + i].
+// tap 0 is the oldest element of bx_full, tap d_conv-1 is the newest.
+//
+// The GGUF conv tensor is ggml ne0 = d_conv, ne1 = n_embd (dims [7, 2048]), so
+// its fastest-varying dimension is the tap: tap t of channel ch lives at flat
+// offset ch*d_conv + t. Reading it as [tap][channel] (t*n_embd + ch) transposes
+// the kernel; verified against llama.cpp's captured conv-0: correct layout
+// matches to 7e-9, transposed layout gives cosine -0.12.
 //
 // The state is the last d_conv-1 = 6 values of bx, so the rolling cache is
 // 6 * n_embd floats = 48 KiB per layer.
@@ -40,12 +45,14 @@ __global__ void __launch_bounds__(256) velox_lfm3_shortconv_kernel(
     const float x = bcx[2 * n_embd + ch];
     const float bx = b * x;
 
-    // conv_out = sum over taps; state[t] holds bx_full[t], bx_full[d_conv-1] = bx
+    // conv_out = sum over taps; state[t] holds bx_full[t], bx_full[d_conv-1] = bx.
+    // The kernel is tap-fastest per channel: conv[ch*d_conv + t].
+    const size_t kbase = (size_t)ch * d_conv;
     float acc = 0.0f;
     for (int t = 0; t < d_conv - 1; ++t) {
-        acc += state[(size_t)t * n_embd + ch] * conv[(size_t)t * n_embd + ch];
+        acc += state[(size_t)t * n_embd + ch] * conv[kbase + t];
     }
-    acc += bx * conv[(size_t)(d_conv - 1) * n_embd + ch];
+    acc += bx * conv[kbase + (d_conv - 1)];
 
     y[ch] = c * acc;
 

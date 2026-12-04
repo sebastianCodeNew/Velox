@@ -80,6 +80,10 @@ def write(path, ver, kv, tensors, data):
     f.close()
 
 src, dst, N = sys.argv[1], sys.argv[2], int(sys.argv[3])
+# `--swa-first` marks the first (conv) layer as sliding-window so llama.cpp's
+# "LFM3 requires sliding window attention layers" check passes for N < 5.
+# Conv layers never run attention, so this does not change their math.
+patch_swa = len(sys.argv) > 4 and sys.argv[4] == "--swa-first"
 ver, kv, tensors, data = parse(src)
 # filter tensors: keep globals + layers < N
 def layer_of(name):
@@ -98,6 +102,13 @@ for k, t, v in kv:
     if t == 9 and ks in ("lfm3.attention.head_count_kv", "lfm3.attention.sliding_window_pattern"):
         et, lst = v; v = (et, lst[:N])
     kv2.append((k, t, v))
+if patch_swa:
+    for i, (k, t, v) in enumerate(kv2):
+        ks = k.decode("utf-8", "replace") if isinstance(k, bytes) else k
+        if ks == "lfm3.attention.sliding_window_pattern":
+            et, lst = v
+            lst = list(lst); lst[0] = True
+            kv2[i] = (k, t, (et, lst))
 # rebuild offsets, 32-aligned, in the kept order
 off = 0
 new_tensors = []

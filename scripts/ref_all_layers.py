@@ -76,7 +76,9 @@ def get(name):
     if tt==0:
         n=1
         for d in dims: n*=d
-        return np.frombuffer(base,dtype=np.float32,count=n,offset=off).reshape(dims).copy()
+        # GGUF stores ne0 fastest, i.e. the reverse of numpy's row-major order:
+        # dims [7, 2048] (7 taps, 2048 channels) is a (2048, 7) numpy array.
+        return np.frombuffer(base,dtype=np.float32,count=n,offset=off).reshape(dims[::-1]).copy()
     raise ValueError(tt)
 def rms(x,w,eps=1e-5): return x/np.sqrt((x*x).mean(-1,keepdims=True)+eps)*w
 
@@ -147,7 +149,7 @@ for il in range(24):
         an=get(f"blk.{il}.attn_norm.weight"); fn=get(f"blk.{il}.ffn_norm.weight")
         pan=get(f"blk.{il}.post_attention_norm.weight")
         in_proj=get(f"blk.{il}.shortconv.in_proj.weight"); out_proj=get(f"blk.{il}.shortconv.out_proj.weight")
-        conv=get(f"blk.{il}.shortconv.conv.weight")
+        conv=get(f"blk.{il}.shortconv.conv.weight").T.copy()  # [7, 2048] tap-major
         x=rms(cur,an); bcx=x@in_proj.T; b,c,xx=bcx[:,:2048],bcx[:,2048:4096],bcx[:,4096:]
         bx=b*xx; state=np.zeros((6,2048)); bxf=np.concatenate([state,bx],0)
         co=np.zeros_like(bx)
