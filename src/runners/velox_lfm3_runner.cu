@@ -1,4 +1,4 @@
-// Velox LFM3 runner: end-to-end decode over the native weight layout.
+﻿// Velox LFM3 runner: end-to-end decode over the native weight layout.
 //
 // Loads weights/lfm3_q4_k_m.gguf, uploads every tensor once, then runs the
 // 24-layer decode loop one token at a time:
@@ -203,6 +203,7 @@ int main(int argc, char** argv) {
     const char* model = "weights/lfm3_q4_k_m.gguf";
     std::vector<int> tokens;
     int steps = 0;
+    bool no_head = false;
     const char* dump = nullptr;
     const char* dump_layers = nullptr;
     const char* dump_debug = nullptr;
@@ -212,6 +213,7 @@ int main(int argc, char** argv) {
             while (*s) { char* e; long v = strtol(s, &e, 10); if (e == s) break; tokens.push_back((int)v); s = e; if (*s == ',') ++s; }
         } else if (!strcmp(argv[i], "--steps") && i + 1 < argc) steps = atoi(argv[++i]);
         else if (!strcmp(argv[i], "--dump-logits") && i + 1 < argc) dump = argv[++i];
+        else if (!strcmp(argv[i], "--no-head")) no_head = true;
         else if (!strcmp(argv[i], "--dump-layers") && i + 1 < argc) dump_layers = argv[++i];
         else if (!strcmp(argv[i], "--dump-debug") && i + 1 < argc) dump_debug = argv[++i];
         else if (!strcmp(argv[i], "--model") && i + 1 < argc) model = argv[++i];
@@ -300,21 +302,21 @@ int main(int argc, char** argv) {
             quantize_act(g_norm, N_EMBD);
 
             if (is_conv) {
-                velox_lfm3_gemv_q4k_kernel<<<(3 * N_EMBD + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), g_xq, g_xd, g_bcx, 3 * N_EMBD, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(3 * N_EMBD + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), g_xq, g_xd, g_bcx, 3 * N_EMBD, N_EMBD);
                 debug_dump_layer(dump_debug, pos, il, "conv.in_proj", g_bcx, 3 * N_EMBD);
                 float* cst = g_convstate + (size_t)il * (D_CONV - 1) * N_EMBD;
                 velox_lfm3_shortconv_kernel<<<(N_EMBD + 255) / 256, 256>>>(g_bcx, cst, tf(&L, il, VELOX_LFM3_ROLE_SHORTCONV_KERNEL), g_op, N_EMBD, D_CONV);
                 quantize_act(g_op, N_EMBD);
-                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), g_xq, g_xd, g_y, N_EMBD, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), g_xq, g_xd, g_y, N_EMBD, N_EMBD);
                 debug_dump_layer(dump_debug, pos, il, "conv.out_proj", g_y, N_EMBD);
             } else {
-                velox_lfm3_gemv_q4k_kernel<<<(N_HEAD * HEAD_DIM + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_Q), tp(&L, il, VELOX_LFM3_ROLE_ATTN_Q), g_xq, g_xd, g_q, N_HEAD * HEAD_DIM, N_EMBD);
-                velox_lfm3_gemv_q4k_kernel<<<(N_KV * HEAD_DIM + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_K), tp(&L, il, VELOX_LFM3_ROLE_ATTN_K), g_xq, g_xd, g_k, N_KV * HEAD_DIM, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_HEAD * HEAD_DIM + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_Q), tp(&L, il, VELOX_LFM3_ROLE_ATTN_Q), g_xq, g_xd, g_q, N_HEAD * HEAD_DIM, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_KV * HEAD_DIM + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_K), tp(&L, il, VELOX_LFM3_ROLE_ATTN_K), g_xq, g_xd, g_k, N_KV * HEAD_DIM, N_EMBD);
                 debug_dump_op(dump_debug, pos, il, "Qcur", g_q, N_HEAD * HEAD_DIM);
                 debug_dump_op(dump_debug, pos, il, "Kcur", g_k, N_KV * HEAD_DIM);
                 const int v_idx = tindex(&L, il, VELOX_LFM3_ROLE_ATTN_V);
                 if (g_dev[v_idx].params) {
-                    velox_lfm3_gemv_q4k_kernel<<<(N_KV * HEAD_DIM + 3) / 4, 128>>>(g_dev[v_idx].words, g_dev[v_idx].params, g_xq, g_xd, g_v, N_KV * HEAD_DIM, N_EMBD);
+                    velox_lfm3_gemv_q4k_kernel<<<(N_KV * HEAD_DIM + 7) / 8, 256>>>(g_dev[v_idx].words, g_dev[v_idx].params, g_xq, g_xd, g_v, N_KV * HEAD_DIM, N_EMBD);
                 } else {
                     velox_lfm3_gemv_q6k_kernel<<<(N_KV * HEAD_DIM + 3) / 4, 128>>>(g_dev[v_idx].words, g_xq, g_xd, g_v, N_KV * HEAD_DIM, N_EMBD);
                 }
@@ -338,12 +340,12 @@ int main(int argc, char** argv) {
                 velox_lfm3_attn_kernel<<<N_HEAD, 128, npos * sizeof(float)>>>(g_q, kc, vc, g_attn, N_HEAD, N_KV, HEAD_DIM, MAX_SEQ, lo, npos, scale);
                 debug_dump_op(dump_debug, pos, il, "attn_out", g_attn, N_EMBD);
                 debug_dump_op(dump_debug, pos, il, "Vcur", g_v, N_KV * HEAD_DIM);
-                velox_lfm3_gemv_q4k_kernel<<<(N_HEAD + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), tp(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), g_xq, g_xd, g_gate, N_HEAD, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_HEAD + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), tp(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), g_xq, g_xd, g_gate, N_HEAD, N_EMBD);
                 debug_dump_op(dump_debug, pos, il, "gate_logit", g_gate, N_HEAD);
                 velox_lfm3_attn_gate_kernel<<<N_HEAD, 128>>>(g_attn, g_gate, N_HEAD, HEAD_DIM);
                 debug_dump_op(dump_debug, pos, il, "attn_gated", g_attn, N_EMBD);
                 quantize_act(g_attn, N_EMBD);
-                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), tp(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), g_xq, g_xd, g_y, N_EMBD, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), tp(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), g_xq, g_xd, g_y, N_EMBD, N_EMBD);
                 debug_dump_layer(dump_debug, pos, il, "self_attn.out_proj", g_y, N_EMBD);
             }
             // operator output is in g_y; move to g_op.
@@ -358,8 +360,8 @@ int main(int argc, char** argv) {
             rms_norm_kernel<<<1, 1024>>>(g_cur, tf(&L, il, VELOX_LFM3_ROLE_FFN_NORM), g_norm, N_EMBD, eps);
             debug_dump_op(dump_debug, pos, il, "ffn_norm", g_norm, N_EMBD);
             quantize_act(g_norm, N_EMBD);
-            velox_lfm3_gemv_q4k_kernel<<<(N_FF + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_FFN_GATE), tp(&L, il, VELOX_LFM3_ROLE_FFN_GATE), g_xq, g_xd, g_ffn_gate, N_FF, N_EMBD);
-            velox_lfm3_gemv_q4k_kernel<<<(N_FF + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_FFN_UP), tp(&L, il, VELOX_LFM3_ROLE_FFN_UP), g_xq, g_xd, g_ffn_up, N_FF, N_EMBD);
+            velox_lfm3_gemv_q4k_kernel<<<(N_FF + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_FFN_GATE), tp(&L, il, VELOX_LFM3_ROLE_FFN_GATE), g_xq, g_xd, g_ffn_gate, N_FF, N_EMBD);
+            velox_lfm3_gemv_q4k_kernel<<<(N_FF + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_FFN_UP), tp(&L, il, VELOX_LFM3_ROLE_FFN_UP), g_xq, g_xd, g_ffn_up, N_FF, N_EMBD);
             debug_dump_op(dump_debug, pos, il, "ffn_gate", g_ffn_gate, N_FF);
             debug_dump_op(dump_debug, pos, il, "ffn_up", g_ffn_up, N_FF);
             velox_lfm3_swiglu_kernel<<<(N_FF + 255) / 256, 256>>>(g_ffn_gate, g_ffn_up, g_ffn_h, N_FF);
@@ -367,7 +369,7 @@ int main(int argc, char** argv) {
             quantize_act(g_ffn_h, N_FF);
             const int d_idx = tindex(&L, il, VELOX_LFM3_ROLE_FFN_DOWN);
             if (g_dev[d_idx].params)
-                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 3) / 4, 128>>>(g_dev[d_idx].words, g_dev[d_idx].params, g_xq, g_xd, g_ffn, N_EMBD, N_FF);
+                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 7) / 8, 256>>>(g_dev[d_idx].words, g_dev[d_idx].params, g_xq, g_xd, g_ffn, N_EMBD, N_FF);
             else
                 velox_lfm3_gemv_q6k_kernel<<<(N_EMBD + 3) / 4, 128>>>(g_dev[d_idx].words, g_xq, g_xd, g_ffn, N_EMBD, N_FF);
             debug_dump_op(dump_debug, pos, il, "ffn_down", g_ffn, N_EMBD);
@@ -389,7 +391,7 @@ int main(int argc, char** argv) {
 
         rms_norm_kernel<<<1, 1024>>>(g_cur, gf(&L, VELOX_LFM3_ROLE_OUTPUT_NORM), g_norm, N_EMBD, eps);
         quantize_act(g_norm, N_EMBD);
-        velox_lfm3_gemv_q6k_kernel<<<(VOCAB + 3) / 4, 128>>>(g_dev[out_idx].words, g_xq, g_xd, g_logits, VOCAB, N_EMBD);
+        if (!no_head) velox_lfm3_gemv_q6k_kernel<<<(VOCAB + 3) / 4, 128>>>(g_dev[out_idx].words, g_xq, g_xd, g_logits, VOCAB, N_EMBD);
     };
 
     int pos = 0;
@@ -410,19 +412,27 @@ int main(int argc, char** argv) {
     // Reports tok/s and effective DRAM bandwidth against the RTX 3050's
     // ~190 GB/s roofline, so every optimization is measured, not guessed.
     cudaDeviceSynchronize();
+    double t_copy = 0.0, t_decode = 0.0;
     const auto t0 = std::chrono::high_resolution_clock::now();
     for (int s = 0; s < steps; ++s) {
+        const auto a0 = std::chrono::high_resolution_clock::now();
         std::vector<float> h(VOCAB);
         cudaMemcpy(h.data(), g_logits, VOCAB * sizeof(float), cudaMemcpyDeviceToHost);
         int best = 0; float bv = h[0];
         for (int i = 1; i < VOCAB; ++i) if (h[i] > bv) { bv = h[i]; best = i; }
+        const auto a1 = std::chrono::high_resolution_clock::now();
         printf("%d ", best);
         decode_step(best, pos); ++pos;
         cudaDeviceSynchronize();
+        const auto a2 = std::chrono::high_resolution_clock::now();
+        t_copy += std::chrono::duration<double>(a1 - a0).count();
+        t_decode += std::chrono::duration<double>(a2 - a1).count();
     }
     const auto t1 = std::chrono::high_resolution_clock::now();
+    fprintf(stdout, "[split] copy+argmax %.3f s, decode+sync %.3f s\n", t_copy, t_decode);
     const double sec = std::chrono::duration<double>(t1 - t0).count();
     if (steps > 0) {
+        fprintf(stdout, "[weights] %.2f MB streamed per step\n", g_weight_bytes / 1e6);
         const double tok_s = steps / sec;
         const double gbs = g_weight_bytes * tok_s / 1e9;
         printf("\n[bench] %d steps in %.3f s = %.2f tok/s, %.1f GB/s (%.1f%% of 190 GB/s roofline)\n",
