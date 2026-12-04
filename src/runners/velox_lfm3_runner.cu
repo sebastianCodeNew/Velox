@@ -264,15 +264,16 @@ int main(int argc, char** argv) {
     cudaMalloc(&g_ffn, N_EMBD * sizeof(float));
     cudaMalloc(&g_bcx, 3 * N_EMBD * sizeof(float));
     cudaMalloc(&g_y, N_EMBD * sizeof(float));
-    cudaMalloc(&g_q, N_HEAD * HEAD_DIM * sizeof(float));
-    cudaMalloc(&g_k, N_KV * HEAD_DIM * sizeof(float));
-    cudaMalloc(&g_v, N_KV * HEAD_DIM * sizeof(float));
-    cudaMalloc(&g_attn, N_HEAD * HEAD_DIM * sizeof(float));
-    cudaMalloc(&g_gate, N_HEAD * sizeof(float));
+    // 8x (N-token) batched-prefill scratch; decode uses the first slot.
+    cudaMalloc(&g_q, 8 * N_HEAD * HEAD_DIM * sizeof(float));
+    cudaMalloc(&g_k, 8 * N_KV * HEAD_DIM * sizeof(float));
+    cudaMalloc(&g_v, 8 * N_KV * HEAD_DIM * sizeof(float));
+    cudaMalloc(&g_attn, 8 * N_HEAD * HEAD_DIM * sizeof(float));
+    cudaMalloc(&g_gate, 8 * N_HEAD * sizeof(float));
     cudaMalloc(&g_logits, (size_t)VOCAB * sizeof(float));
-    cudaMalloc(&g_ffn_gate, N_FF * sizeof(float));
-    cudaMalloc(&g_ffn_up, N_FF * sizeof(float));
-    cudaMalloc(&g_ffn_h, N_FF * sizeof(float));
+    cudaMalloc(&g_ffn_gate, 8 * N_FF * sizeof(float));
+    cudaMalloc(&g_ffn_up, 8 * N_FF * sizeof(float));
+    cudaMalloc(&g_ffn_h, 8 * N_FF * sizeof(float));
     cudaMalloc(&g_xq, N_FF * sizeof(int8_t));
     cudaMalloc(&g_xd, (N_FF / VELOX_LFM3_Q8_1_BLOCK) * sizeof(__half));
 
