@@ -92,12 +92,12 @@ __global__ void __launch_bounds__(128) velox_lfm3_qk_norm_rope_kernel(
 //
 // Arithmetic mirrors llama.cpp's ggml-cuda fattn-vec path on CUDA (where
 // V_DOT2_F32_F16_AVAILABLE is undefined):
-//   Q  : float -> half2, then *= make_half2(scale, scale)   (half2 multiply)
-//   KQ : ggml_cuda_mad(float&, half2 K, half2 Q)
-//        = float2 t = __half22float2(K*Q); acc += t.x + t.y
-//   P  : expf in float, stored to shared as half
-//   VKQ: half2 accumulator, VKQ += V_half2 * P_half2
-//   out: float(VKQ) summed over warps, divided by KQ_sum (float)
+//   Q  : float2, *= scale in F32
+//   KQ : ggml_cuda_mad(float&, half2 K, float2 Q)
+//        = float2 t = __half22float2(K); acc += t.x*Q.x + t.y*Q.y
+//   P  : expf in float
+//   VKQ: float2 per thread, VKQ += V_half2 * P  (F32 accumulate)
+//   out: per-thread partial, divided by KQ_sum (float)
 __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
     const float* __restrict__ q,
     const __half* __restrict__ K,
@@ -164,8 +164,7 @@ __global__ void __launch_bounds__(128) velox_lfm3_attn_kernel(
         s_scores[idx] = s_scores[idx] * inv;
     __syncthreads();
 
-    // Phase 3: weighted sum of V. Thread t owns the half2 (dim 2t, 2t+1) and
-    // accumulates in half2, exactly like llama.cpp's VKQ register array.
+    // Phase 3: weighted sum of V (F16 cache, widened to F32).
     const __half* __restrict__ vlo = V + ((size_t)kvh * max_seq + lo) * head_dim;
     float o = 0.0f;
     for (int idx = 0; idx < n; ++idx) {
