@@ -302,21 +302,21 @@ int main(int argc, char** argv) {
             quantize_act(g_norm, N_EMBD);
 
             if (is_conv) {
-                velox_lfm3_gemv_q4k_kernel<<<(3 * N_EMBD + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), g_xq, g_xd, g_bcx, 3 * N_EMBD, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(3 * N_EMBD + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_IN), g_xq, g_xd, g_bcx, 3 * N_EMBD, N_EMBD);
                 debug_dump_layer(dump_debug, pos, il, "conv.in_proj", g_bcx, 3 * N_EMBD);
                 float* cst = g_convstate + (size_t)il * (D_CONV - 1) * N_EMBD;
                 velox_lfm3_shortconv_kernel<<<(N_EMBD + 255) / 256, 256>>>(g_bcx, cst, tf(&L, il, VELOX_LFM3_ROLE_SHORTCONV_KERNEL), g_op, N_EMBD, D_CONV);
                 quantize_act(g_op, N_EMBD);
-                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), g_xq, g_xd, g_y, N_EMBD, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), tp(&L, il, VELOX_LFM3_ROLE_SHORTCONV_OUT), g_xq, g_xd, g_y, N_EMBD, N_EMBD);
                 debug_dump_layer(dump_debug, pos, il, "conv.out_proj", g_y, N_EMBD);
             } else {
-                velox_lfm3_gemv_q4k_kernel<<<(N_HEAD * HEAD_DIM + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_Q), tp(&L, il, VELOX_LFM3_ROLE_ATTN_Q), g_xq, g_xd, g_q, N_HEAD * HEAD_DIM, N_EMBD);
-                velox_lfm3_gemv_q4k_kernel<<<(N_KV * HEAD_DIM + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_K), tp(&L, il, VELOX_LFM3_ROLE_ATTN_K), g_xq, g_xd, g_k, N_KV * HEAD_DIM, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_HEAD * HEAD_DIM + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_Q), tp(&L, il, VELOX_LFM3_ROLE_ATTN_Q), g_xq, g_xd, g_q, N_HEAD * HEAD_DIM, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_KV * HEAD_DIM + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_K), tp(&L, il, VELOX_LFM3_ROLE_ATTN_K), g_xq, g_xd, g_k, N_KV * HEAD_DIM, N_EMBD);
                 debug_dump_op(dump_debug, pos, il, "Qcur", g_q, N_HEAD * HEAD_DIM);
                 debug_dump_op(dump_debug, pos, il, "Kcur", g_k, N_KV * HEAD_DIM);
                 const int v_idx = tindex(&L, il, VELOX_LFM3_ROLE_ATTN_V);
                 if (g_dev[v_idx].params) {
-                    velox_lfm3_gemv_q4k_kernel<<<(N_KV * HEAD_DIM + 7) / 8, 256>>>(g_dev[v_idx].words, g_dev[v_idx].params, g_xq, g_xd, g_v, N_KV * HEAD_DIM, N_EMBD);
+                    velox_lfm3_gemv_q4k_kernel<<<(N_KV * HEAD_DIM + 3) / 4, 128>>>(g_dev[v_idx].words, g_dev[v_idx].params, g_xq, g_xd, g_v, N_KV * HEAD_DIM, N_EMBD);
                 } else {
                     velox_lfm3_gemv_q6k_kernel<<<(N_KV * HEAD_DIM + 3) / 4, 128>>>(g_dev[v_idx].words, g_xq, g_xd, g_v, N_KV * HEAD_DIM, N_EMBD);
                 }
@@ -340,12 +340,12 @@ int main(int argc, char** argv) {
                 velox_lfm3_attn_kernel<<<N_HEAD, 128, npos * sizeof(float)>>>(g_q, kc, vc, g_attn, N_HEAD, N_KV, HEAD_DIM, MAX_SEQ, lo, npos, scale);
                 debug_dump_op(dump_debug, pos, il, "attn_out", g_attn, N_EMBD);
                 debug_dump_op(dump_debug, pos, il, "Vcur", g_v, N_KV * HEAD_DIM);
-                velox_lfm3_gemv_q4k_kernel<<<(N_HEAD + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), tp(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), g_xq, g_xd, g_gate, N_HEAD, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_HEAD + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), tp(&L, il, VELOX_LFM3_ROLE_ATTN_GATE), g_xq, g_xd, g_gate, N_HEAD, N_EMBD);
                 debug_dump_op(dump_debug, pos, il, "gate_logit", g_gate, N_HEAD);
                 velox_lfm3_attn_gate_kernel<<<N_HEAD, 128>>>(g_attn, g_gate, N_HEAD, HEAD_DIM);
                 debug_dump_op(dump_debug, pos, il, "attn_gated", g_attn, N_EMBD);
                 quantize_act(g_attn, N_EMBD);
-                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), tp(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), g_xq, g_xd, g_y, N_EMBD, N_EMBD);
+                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), tp(&L, il, VELOX_LFM3_ROLE_ATTN_OUTPUT), g_xq, g_xd, g_y, N_EMBD, N_EMBD);
                 debug_dump_layer(dump_debug, pos, il, "self_attn.out_proj", g_y, N_EMBD);
             }
             // operator output is in g_y; move to g_op.
@@ -360,8 +360,8 @@ int main(int argc, char** argv) {
             rms_norm_kernel<<<1, 1024>>>(g_cur, tf(&L, il, VELOX_LFM3_ROLE_FFN_NORM), g_norm, N_EMBD, eps);
             debug_dump_op(dump_debug, pos, il, "ffn_norm", g_norm, N_EMBD);
             quantize_act(g_norm, N_EMBD);
-            velox_lfm3_gemv_q4k_kernel<<<(N_FF + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_FFN_GATE), tp(&L, il, VELOX_LFM3_ROLE_FFN_GATE), g_xq, g_xd, g_ffn_gate, N_FF, N_EMBD);
-            velox_lfm3_gemv_q4k_kernel<<<(N_FF + 7) / 8, 256>>>(tw(&L, il, VELOX_LFM3_ROLE_FFN_UP), tp(&L, il, VELOX_LFM3_ROLE_FFN_UP), g_xq, g_xd, g_ffn_up, N_FF, N_EMBD);
+            velox_lfm3_gemv_q4k_kernel<<<(N_FF + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_FFN_GATE), tp(&L, il, VELOX_LFM3_ROLE_FFN_GATE), g_xq, g_xd, g_ffn_gate, N_FF, N_EMBD);
+            velox_lfm3_gemv_q4k_kernel<<<(N_FF + 3) / 4, 128>>>(tw(&L, il, VELOX_LFM3_ROLE_FFN_UP), tp(&L, il, VELOX_LFM3_ROLE_FFN_UP), g_xq, g_xd, g_ffn_up, N_FF, N_EMBD);
             debug_dump_op(dump_debug, pos, il, "ffn_gate", g_ffn_gate, N_FF);
             debug_dump_op(dump_debug, pos, il, "ffn_up", g_ffn_up, N_FF);
             velox_lfm3_swiglu_kernel<<<(N_FF + 255) / 256, 256>>>(g_ffn_gate, g_ffn_up, g_ffn_h, N_FF);
@@ -369,7 +369,7 @@ int main(int argc, char** argv) {
             quantize_act(g_ffn_h, N_FF);
             const int d_idx = tindex(&L, il, VELOX_LFM3_ROLE_FFN_DOWN);
             if (g_dev[d_idx].params)
-                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 7) / 8, 256>>>(g_dev[d_idx].words, g_dev[d_idx].params, g_xq, g_xd, g_ffn, N_EMBD, N_FF);
+                velox_lfm3_gemv_q4k_kernel<<<(N_EMBD + 3) / 4, 128>>>(g_dev[d_idx].words, g_dev[d_idx].params, g_xq, g_xd, g_ffn, N_EMBD, N_FF);
             else
                 velox_lfm3_gemv_q6k_kernel<<<(N_EMBD + 3) / 4, 128>>>(g_dev[d_idx].words, g_xq, g_xd, g_ffn, N_EMBD, N_FF);
             debug_dump_op(dump_debug, pos, il, "ffn_down", g_ffn, N_EMBD);
