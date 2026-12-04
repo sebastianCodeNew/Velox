@@ -352,7 +352,7 @@ int main(int argc, char** argv) {
             cudaMemcpy(g_op, g_y, N_EMBD * sizeof(float), cudaMemcpyDeviceToDevice);
 
             float* post_attn = tf(&L, il, VELOX_LFM3_ROLE_POST_ATTENTION_NORM);
-            if (post_attn) rms_norm_kernel<<<1, 1024>>>(g_op, post_attn, g_y, N_EMBD, eps), cudaMemcpy(g_op, g_y, N_EMBD * sizeof(float), cudaMemcpyDeviceToDevice);
+            if (post_attn) rms_norm_kernel<<<1, 1024>>>(g_op, post_attn, g_op, N_EMBD, eps);
             add_kernel<<<N_EMBD / 256, 256>>>(g_prev, g_op, g_cur, N_EMBD);
             debug_dump(dump_debug, pos, "post_op_add", g_cur, N_EMBD);
 
@@ -375,7 +375,7 @@ int main(int argc, char** argv) {
             debug_dump_op(dump_debug, pos, il, "ffn_down", g_ffn, N_EMBD);
 
             float* post_ffw = tf(&L, il, VELOX_LFM3_ROLE_POST_FFW_NORM);
-            if (post_ffw) rms_norm_kernel<<<1, 1024>>>(g_ffn, post_ffw, g_y, N_EMBD, eps), cudaMemcpy(g_ffn, g_y, N_EMBD * sizeof(float), cudaMemcpyDeviceToDevice);
+            if (post_ffw) rms_norm_kernel<<<1, 1024>>>(g_ffn, post_ffw, g_ffn, N_EMBD, eps);
             debug_dump_op(dump_debug, pos, il, "ffn_post_norm", g_ffn, N_EMBD);
             g_dbg_layer = -1;
             add_kernel<<<N_EMBD / 256, 256>>>(g_cur, g_ffn, g_cur, N_EMBD);
