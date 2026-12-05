@@ -125,8 +125,8 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q6k_kernel(
         const int w1 = (int)((ql1 >> shift) & 0x0F0F0F0Fu)
                      | (int)(((qh1 >> qshift) & 0x03030303u) << 4);
 
-        const int u0 = *reinterpret_cast<const int*>(xq + b * 256 + k0);
-        const int u1 = *reinterpret_cast<const int*>(xq + b * 256 + k0 + 4);
+        const int u0 = __ldg(reinterpret_cast<const int*>(xq + b * 256 + k0));
+        const int u1 = __ldg(reinterpret_cast<const int*>(xq + b * 256 + k0 + 4));
 
         int sumi = __dp4a(w0, u0, 0);
         sumi = __dp4a(w1, u1, sumi);
