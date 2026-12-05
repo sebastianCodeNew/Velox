@@ -1,4 +1,4 @@
-ï»¿// Velox LFM3 runner: end-to-end decode over the native weight layout.
+// Velox LFM3 runner: end-to-end decode over the native weight layout.
 //
 // Loads weights/lfm3_q4_k_m.gguf, uploads every tensor once, then runs the
 // 24-layer decode loop one token at a time:
