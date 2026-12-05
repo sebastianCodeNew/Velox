@@ -82,13 +82,24 @@ static void upload_all(const Win32GgufMap* map, const VeloxLfm3Layout* L) {
         const int cols = (int)lt->cols, rows = (int)lt->rows;
         if (lt->family == VELOX_LFM3_FAMILY_Q4K_WORDS) {
             const size_t blocks = (size_t)rows * (cols / 256);
-            d.words_bytes = blocks * 128; d.params_bytes = blocks * 20;
+            d.words_bytes = blocks * 256; d.params_bytes = blocks * 20;
             g_weight_bytes += (double)(d.words_bytes + d.params_bytes);
             cudaMalloc(&d.words, d.words_bytes);
             cudaMalloc(&d.params, d.params_bytes);
-            std::vector<uint8_t> hw(d.words_bytes), hp(d.params_bytes);
+            std::vector<uint8_t> hw(d.words_bytes), hp(d.params_bytes), htemp(blocks * 128);
             for (size_t b = 0; b < blocks; ++b)
-                velox_lfm3_q4k_split_block(src + b * 144, hw.data() + b * 128, hp.data() + b * 20);
+                velox_lfm3_q4k_split_block(src + b * 144, htemp.data() + b * 128, hp.data() + b * 20);
+            for (size_t b = 0; b < blocks; ++b) {
+                const uint8_t* srcb = htemp.data() + b * 128;
+                for (int lane = 0; lane < 32; ++lane) {
+                    const int h = lane >> 2;
+                    const int sub = lane & 3;
+                    const int g = h >> 1;
+                    size_t dst_off = ((size_t)lane * blocks + b) * 8;
+                    size_t src_off = g * 32 + sub * 8;
+                    for (int i = 0; i < 8; ++i) hw[dst_off + i] = srcb[src_off + i];
+                }
+            }
             cudaMemcpy(d.words, hw.data(), d.words_bytes, cudaMemcpyHostToDevice);
             cudaMemcpy(d.params, hp.data(), d.params_bytes, cudaMemcpyHostToDevice);
         } else if (lt->family == VELOX_LFM3_FAMILY_Q6K) {
