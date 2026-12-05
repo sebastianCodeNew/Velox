@@ -143,8 +143,9 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q4k_kernel(
 
     for (int b = 0; b < blocks; ++b) {
         const uint8_t* p = wrow + b * VELOX_LFM3_Q4K_WORDS_BYTES + g * 32 + sub * 8;
-        uint32_t w0 = __ldg(reinterpret_cast<const uint32_t*>(p));
-        uint32_t w1 = __ldg(reinterpret_cast<const uint32_t*>(p + 4));
+        const uint2 wraw = __ldg(reinterpret_cast<const uint2*>(p));
+        uint32_t w0 = wraw.x;
+        uint32_t w1 = wraw.y;
         if (hi) { w0 >>= 4; w1 >>= 4; }
         const int q0 = (int)(w0 & 0x0F0F0F0Fu);
         const int q1 = (int)(w1 & 0x0F0F0F0Fu);
