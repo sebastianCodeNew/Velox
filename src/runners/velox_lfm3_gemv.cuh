@@ -160,11 +160,12 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q4k_kernel(
         sx = __dp4a(0x01010101, u1, sx);
 
         const uint8_t* pr = prow + b * 20;
-        const float dh   = __half2float(xd[b * 8 + h]);
-        const float d    = __half2float(*reinterpret_cast<const __half*>(pr));
-        const float dmin = __half2float(*reinterpret_cast<const __half*>(pr + 2));
-        const float sc   = (float)pr[4 + h];
-        const float mn   = (float)pr[12 + h];
+        const float dh   = __half2float(__ldg(&xd[b * 8 + h]));
+        const __half2 hraw = __ldg(reinterpret_cast<const __half2*>(pr));
+        const float d    = __half2float(hraw.x);
+        const float dmin = __half2float(hraw.y);
+        const float sc   = (float)__ldg(&pr[4 + h]);
+        const float mn   = (float)__ldg(&pr[12 + h]);
 
         acc += d    * (dh * ((float)dot * sc))
              - dmin * (dh * ((float)sx  * mn));

@@ -134,9 +134,9 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q6k_kernel(
         sumi = __dp4a((int)0xE0E0E0E0, u0, sumi);   // -32 per value
         sumi = __dp4a((int)0xE0E0E0E0, u1, sumi);
 
-        const float dv = __half2float(*reinterpret_cast<const __half*>(blk + 208));
+        const float dv = __half2float(__ldg(reinterpret_cast<const __half*>(blk + 208)));
         const float dh = __half2float(__ldg(&xd[b * 8 + h / 2]));
-        const float sc = (float)(int8_t)blk[192 + h];
+        const float sc = (float)(int8_t)__ldg(&blk[192 + h]);
 
         acc += dv * (dh * ((float)sumi * sc));
     }
