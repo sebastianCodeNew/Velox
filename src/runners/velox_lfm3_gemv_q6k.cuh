@@ -125,8 +125,9 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q6k_kernel(
         const int w1 = (int)((ql1 >> shift) & 0x0F0F0F0Fu)
                      | (int)(((qh1 >> qshift) & 0x03030303u) << 4);
 
-        const int u0 = __ldg(reinterpret_cast<const int*>(xq + b * 256 + k0));
-        const int u1 = __ldg(reinterpret_cast<const int*>(xq + b * 256 + k0 + 4));
+        const int2 uraw = __ldg(reinterpret_cast<const int2*>(xq + b * 256 + k0));
+        const int u0 = uraw.x;
+        const int u1 = uraw.y;
 
         int sumi = __dp4a(w0, u0, 0);
         sumi = __dp4a(w1, u1, sumi);
@@ -196,8 +197,9 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemm_q6k_kernel(
         #pragma unroll
         for (int t = 0; t < 8; ++t) {
             if (t >= n_tokens) break;
-            const int u0 = *reinterpret_cast<const int*>(xq + (size_t)t * cols + b * 256 + k0);
-            const int u1 = *reinterpret_cast<const int*>(xq + (size_t)t * cols + b * 256 + k0 + 4);
+            const int2 uraw = __ldg(reinterpret_cast<const int2*>(xq + (size_t)t * cols + b * 256 + k0));
+            int u0 = uraw.x;
+            int u1 = uraw.y;
             int sumi = __dp4a(w0, u0, 0);
             sumi = __dp4a(w1, u1, sumi);
             sumi = __dp4a((int)0xE0E0E0E0, u0, sumi);
