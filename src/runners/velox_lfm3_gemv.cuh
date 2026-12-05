@@ -150,8 +150,9 @@ __global__ void __launch_bounds__(128) velox_lfm3_gemv_q4k_kernel(
         const int q0 = (int)(w0 & 0x0F0F0F0Fu);
         const int q1 = (int)(w1 & 0x0F0F0F0Fu);
 
-        const int u0 = __ldg(reinterpret_cast<const int*>(xq + b * 256 + k0));
-        const int u1 = __ldg(reinterpret_cast<const int*>(xq + b * 256 + k0 + 4));
+        const int2 uraw = __ldg(reinterpret_cast<const int2*>(xq + b * 256 + k0));
+        const int u0 = uraw.x;
+        const int u1 = uraw.y;
 
         int dot = __dp4a(q0, u0, 0);
         dot = __dp4a(q1, u1, dot);
